@@ -158,6 +158,16 @@ def test_ais():
     assert f.ais_category(84) == "tanker" and f.ais_category("70") == "cargo" and f.ais_category(30) is None
 
 
+def test_pick_facts_tag_switch():
+    import fetch_data as fd
+    usd = lambda y, v: {"start": f"{y}-01-01", "end": f"{y}-12-31", "val": v, "fy": y, "fp": "FY", "form": "10-K", "filed": f"{y + 1}-02-01"}  # noqa: E731
+    facts = {"facts": {"us-gaap": {"Revenues": {"units": {"USD": [usd(2023, 176), usd(2024, 185)]}},
+                                   "RevenueFromContractWithCustomerExcludingAssessedTax": {"units": {"USD": [usd(2024, 180), usd(2025, 190)]}}}}}
+    a, _ = fd.pick_facts(facts, ["Revenues", "RevenueFromContractWithCustomerExcludingAssessedTax"], False)
+    assert [(r["end"][:4], r["val"]) for r in a] == [("2023", 176), ("2024", 185), ("2025", 190)]
+    assert a[-1]["tag"] == "RevenueFromContractWithCustomerExcludingAssessedTax"
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

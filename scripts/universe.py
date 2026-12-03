@@ -71,6 +71,7 @@ EX21_BUDGET = int(os.environ.get("UNIVERSE_EX21_BUDGET", "700"))
 FSN_MONTHS_PER_RUN = int(os.environ.get("UNIVERSE_FSN_MONTHS", "3"))
 FIGI_BUDGET = int(os.environ.get("UNIVERSE_FIGI_BUDGET", "1500"))
 FACTS_BUDGET = int(os.environ.get("UNIVERSE_FACTS_BUDGET", "3000"))  # per-company XBRL API calls per run when the bulk zip is refused
+FACTS_VER = 2  # bump when financials_from_facts changes
 PERIODIC = ("10-K", "10-Q", "20-F", "40-F", "10-K/A", "10-Q/A", "10-KT")
 MIN_TICKERS, MIN_COMPANIES = 1000, 500  # sanity floors for the SEC bulk files
 FILING_FORMS = {"10-K", "10-Q", "8-K", "10-K/A", "10-Q/A", "DEF 14A", "S-1", "20-F", "6-K", "40-F", "SC 13D", "SC 13G",
@@ -235,7 +236,7 @@ def financials_from_facts(facts: dict) -> tuple[dict, float | None]:
         a, q = pick_facts(facts, tags, key in config.BALANCE_ITEMS)
         if a or q:
             fin[key] = {"annual": [[r["end"], r["val"], r["fy"], r["fp"]] for r in a],
-                        "quarterly": [[r["end"], r["val"], r["fy"], r["fp"]] for r in q], "tag": (a or q)[0]["tag"]}
+                        "quarterly": [[r["end"], r["val"], r["fy"], r["fp"]] for r in q], "tag": (a or q)[-1]["tag"]}
     so = None
     dei = facts.get("facts", {}).get("dei", {}).get("EntityCommonStockSharesOutstanding", {}).get("units", {}).get("shares", [])
     if dei:
@@ -271,6 +272,10 @@ def phase_bulk(st: dict) -> None:
         save("companies", cos)
         st["subs_date"] = TODAY.isoformat()
         log(f"bulk: {len(cos)} companies from submissions")
+    if st.get("facts_ver") != FACTS_VER:  # parser changed: refetch everyone (old numbers stay until then)
+        for c in cos.values():
+            c["facts_at"] = None
+        st["facts_ver"], st["facts_date"] = FACTS_VER, None
     if st.get("facts_date") == TODAY.isoformat():
         log("bulk: financials already refreshed today")
         return

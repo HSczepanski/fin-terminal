@@ -355,9 +355,12 @@ def sec_ua() -> str:
 
 
 def pick_facts(facts: dict, tags: list[str], balance: bool):
-    """Return (annual, quarterly) lists of {end, val, fy, fp, form, filed} for the first tag with data."""
+    """Return (annual, quarterly) lists of {end, val, fy, fp, form, filed, tag}. Tags are merged period by period
+    (earlier tags in the list win), so a company that switches tags (e.g. Revenues -> RevenueFromContract...) keeps
+    a continuous history including its newest year."""
     gaap = facts.get("facts", {}).get("us-gaap", {})
-    for tag in tags:
+    annual, quarterly = {}, {}
+    for pri, tag in enumerate(tags):
         node = gaap.get(tag)
         if not node:
             continue
@@ -365,7 +368,7 @@ def pick_facts(facts: dict, tags: list[str], balance: bool):
         unit = "USD" if "USD" in units else ("USD/shares" if "USD/shares" in units else next(iter(units), None))
         if not unit:
             continue
-        annual, quarterly = {}, {}
+        a_t, q_t = {}, {}
         for f in units[unit]:
             form = f.get("form", "")
             if not form.startswith(("10-K", "10-Q", "20-F", "40-F")):
@@ -373,24 +376,26 @@ def pick_facts(facts: dict, tags: list[str], balance: bool):
             end = f.get("end")
             start = f.get("start")
             rec = {"end": end, "val": f.get("val"), "fy": f.get("fy"), "fp": f.get("fp"),
-                   "form": form, "filed": f.get("filed"), "tag": tag, "unit": unit}
+                   "form": form, "filed": f.get("filed"), "tag": tag, "unit": unit, "pri": pri}
             if balance:
-                bucket = annual if f.get("fp") == "FY" else quarterly
+                bucket = a_t if f.get("fp") == "FY" else q_t
             else:
                 if not start:
                     continue
                 days = (dt.date.fromisoformat(end) - dt.date.fromisoformat(start)).days
-                bucket = annual if 350 <= days <= 380 else quarterly if 80 <= days <= 100 else None
+                bucket = a_t if 350 <= days <= 380 else q_t if 80 <= days <= 100 else None
                 if bucket is None:
                     continue
             # keep the most recently filed value for each period end (captures restatements)
             if end not in bucket or (rec["filed"] or "") > (bucket[end]["filed"] or ""):
                 bucket[end] = rec
-        if annual or quarterly:
-            a = sorted(annual.values(), key=lambda r: r["end"])[-5:]
-            q = sorted(quarterly.values(), key=lambda r: r["end"])[-8:]
-            return a, q
-    return [], []
+        for src_b, dst in ((a_t, annual), (q_t, quarterly)):
+            for end, rec in src_b.items():
+                if end not in dst:  # earlier (preferred) tags already claimed this period
+                    dst[end] = rec
+    a = sorted(annual.values(), key=lambda r: r["end"])[-5:]
+    q = sorted(quarterly.values(), key=lambda r: r["end"])[-8:]
+    return a, q
 
 
 def run_edgar():
@@ -426,7 +431,7 @@ def run_edgar():
                 a, q = pick_facts(facts, tags, key in config.BALANCE_ITEMS)
                 fin[key] = {"annual": [[r["end"], r["val"], r["fy"], r["fp"]] for r in a],
                             "quarterly": [[r["end"], r["val"], r["fy"], r["fp"]] for r in q],
-                            "tag": (a or q)[0]["tag"] if (a or q) else None}
+                            "tag": (a or q)[-1]["tag"] if (a or q) else None}
             so = None
             dei = facts.get("facts", {}).get("dei", {}).get("EntityCommonStockSharesOutstanding", {}).get("units", {}).get("shares", [])
             if dei:
