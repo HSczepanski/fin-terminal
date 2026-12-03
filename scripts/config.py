@@ -57,7 +57,6 @@ FRED_SERIES = [
     ("DEXJPUS", "USDJPY (H.10 noon)", "Markets", "idx", None),
     ("DEXUSEU", "EURUSD (H.10 noon)", "Markets", "fx", None),
     ("GASREGW", "US Gasoline Retail", "Markets", "$/gal", None),
-    ("WCESTUS1", "US Crude Stocks ex-SPR", "Markets", "mbbl", None),
     # Global 10Y government yields (OECD, monthly)
     ("IRLTLT01DEM156N", "Germany 10Y (monthly)", "Global", "%", None),
     ("IRLTLT01GBM156N", "UK 10Y (monthly)", "Global", "%", None),
@@ -70,7 +69,6 @@ FRED_SERIES = [
 FRED_SCALE = {
     "ICSA": 0.001,      # persons -> thousands
     "WALCL": 0.001,     # $ millions -> $ billions
-    "WCESTUS1": 0.001,  # thousand barrels -> million barrels
     # PAYEMS is already in thousands; RRPONTSYD is already in $ billions.
 }
 

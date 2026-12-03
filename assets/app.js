@@ -422,11 +422,11 @@ V.AUC = (el) => {
   if (!a) { el.innerHTML = head('AUC', 'Treasury auctions') + missing('auction'); return; }
   const pct = (x, r) => x != null && r.total_accepted ? num(x / r.total_accepted * 100, 1) + '%' : '—';
   el.innerHTML = head('AUC', 'US Treasury auctions · announced schedule and results')
-    + `<div class="grid">${panel('UPCOMING', auctionTable(a.upcoming), { foot: src(a) + ' · <a href="https://www.treasurydirect.gov/auctions/upcoming/" target="_blank" rel="noopener">TreasuryDirect</a>' })}
+    + `<div class="grid">${panel('UPCOMING', (a.upcoming_note ? `<div class="note" style="margin-bottom:6px">${esc(a.upcoming_note)}</div>` : '') + auctionTable(a.upcoming), { foot: src(a) + ' · <a href="https://www.treasurydirect.gov/auctions/upcoming/" target="_blank" rel="noopener">TreasuryDirect</a>' })}
     ${panel('RECENT RESULTS', `<div class="tablewrap"><table><tr><th>Date</th><th>Security</th><th class="r">Stop</th><th class="r">Bid/Cov</th><th class="r">Indirect</th><th class="r">Direct</th><th class="r">Dealer</th><th class="r">Size</th></tr>
       ${a.results.map(r => { const y = r.high_yield ?? r.high_investment_rate ?? r.high_discnt_rate; return `<tr><td>${fdate(r.auction_date)}</td><td>${esc(r.security_term)} ${esc(r.security_type)}</td>
       <td class="r amber">${y == null ? '—' : num(y, 3) + '%'}</td><td class="r">${num(r.bid_to_cover_ratio, 2)}</td><td class="r">${pct(r.indirect_bidder_accepted, r)}</td><td class="r">${pct(r.direct_bidder_accepted, r)}</td><td class="r">${pct(r.primary_dealer_accepted, r)}</td><td class="r">${fmtUSD(r.total_accepted || r.offering_amt)}</td></tr>`; }).join('')}</table></div>
-      <div class="note" style="margin-top:6px">Stop = high yield (coupons), high investment rate (bills, bond-equivalent). Bidder shares are of total accepted, including SOMA/noncompetitive.</div>`, { cls: 'span2', foot: src(a) })}</div>`;
+      <div class="note" style="margin-top:6px">Stop = high yield (coupons), high investment rate (bills, bond-equivalent). Bidder shares are of total accepted, including SOMA/noncompetitive.${a.latest_result ? ` Latest result in Treasury's dataset: ${fdate(a.latest_result, 'mdy')}.` : ''}</div>`, { cls: 'span2', foot: src(a) })}</div>`;
 };
 
 V.CRDT = (el) => {

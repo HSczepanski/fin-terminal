@@ -235,8 +235,15 @@ def build_curve(by_date: dict, source: str):
 def run_curve():
     by_date = {}
     try:
-        for year in (TODAY.year - 2, TODAY.year - 1, TODAY.year):
-            by_date.update(parse_treasury_csv(http_get(treasury_curve_url(year)).decode("utf-8", "replace")))
+        for year in (TODAY.year, TODAY.year - 1, TODAY.year - 2):
+            try:
+                by_date.update(parse_treasury_csv(http_get(treasury_curve_url(year)).decode("utf-8", "replace")))
+            except Exception as e:  # noqa: BLE001
+                if year == TODAY.year:
+                    raise  # no current-year file -> use the FRED fallback
+                print(f"  treasury.gov {year} file unavailable ({e}); continuing", file=sys.stderr)
+        if not by_date:
+            raise RuntimeError("no rows in Treasury CSV")
         src = "U.S. Department of the Treasury, Daily Par Yield Curve Rates"
     except Exception as e:  # noqa: BLE001
         print(f"  treasury.gov failed ({e}); falling back to FRED", file=sys.stderr)
@@ -260,8 +267,20 @@ def fiscal_get(endpoint: str, params: dict) -> list[dict]:
     return json.loads(http_get(f"{FISCAL}{endpoint}?{q}"))["data"]
 
 
+def fiscal_get_all(endpoint: str, params: dict, max_pages: int = 10) -> list[dict]:
+    """Follow Fiscal Data pagination using meta['total-pages'] (asking past the last page returns 404)."""
+    out, page, total = [], 1, 1
+    while page <= min(total, max_pages):
+        q = urllib.parse.urlencode({**params, "page[number]": str(page)}, safe=":,[]-")
+        res = json.loads(http_get(f"{FISCAL}{endpoint}?{q}"))
+        out += res.get("data", [])
+        total = int((res.get("meta") or {}).get("total-pages") or 1)
+        page += 1
+    return out
+
+
 def clean_auction(r: dict) -> dict:
-    keep = ["auction_date", "issue_date", "announcemt_date", "security_type", "security_term", "cusip",
+    keep = ["record_date", "auction_date", "issue_date", "announcemt_date", "security_type", "security_term", "cusip",
             "reopening", "offering_amt", "high_yield", "high_discnt_rate", "high_investment_rate", "int_rate",
             "bid_to_cover_ratio", "total_accepted", "primary_dealer_accepted", "direct_bidder_accepted",
             "indirect_bidder_accepted", "maturity_date"]
@@ -280,18 +299,24 @@ def clean_auction(r: dict) -> dict:
 
 
 def run_auctions():
-    upcoming = fiscal_get("/v1/accounting/od/upcoming_auctions",
-                          {"filter": f"auction_date:gte:{TODAY.isoformat()}", "sort": "auction_date",
-                           "page[size]": "100"})
-    results = fiscal_get("/v1/accounting/od/auctions_query",
-                         {"filter": f"auction_date:lte:{TODAY.isoformat()}", "sort": "-auction_date",
-                          "page[size]": "60"})
-    results = [clean_auction(r) for r in results]
+    # Upcoming: Treasury's announcement dataset, newest publication first. Keep auctions from today on;
+    # if every announced auction has already happened, show the latest announced batch instead.
+    ann = [clean_auction(r) for r in fiscal_get("/v1/accounting/od/upcoming_auctions", {"sort": "-record_date", "page[size]": "100"})]
+    upcoming = sorted([r for r in ann if r.get("auction_date", "") >= TODAY.isoformat()], key=lambda r: r["auction_date"])
+    upcoming_note = None
+    if not upcoming and ann:
+        last_rec = max((r.get("record_date") or "") for r in ann) if any(r.get("record_date") for r in ann) else None
+        upcoming = sorted(ann, key=lambda r: r.get("auction_date", ""))[-12:]
+        upcoming_note = f"No auctions announced beyond today yet; showing the latest announced (published {last_rec or 'recently'})."
+    # Results: newest auctions that have results (bid-to-cover); announced-but-not-held rows are skipped.
+    results = [clean_auction(r) for r in fiscal_get("/v1/accounting/od/auctions_query",
+                                                    {"filter": f"auction_date:lte:{TODAY.isoformat()}", "sort": "-auction_date", "page[size]": "120"})]
     results = [r for r in results if "bid_to_cover_ratio" in r][:40]
     write_json("auctions.json", {"source": "U.S. Treasury Fiscal Data API",
                                  "source_url": "https://fiscaldata.treasury.gov/datasets/treasury-securities-auctions-data/",
                                  "updated": now_iso(),
-                                 "upcoming": [clean_auction(r) for r in upcoming],
+                                 "upcoming": upcoming, "upcoming_note": upcoming_note,
+                                 "latest_result": results[0]["auction_date"] if results else None,
                                  "results": results})
     return f"{len(upcoming)} upcoming, {len(results)} results"
 
@@ -445,14 +470,8 @@ def parse_tga(rows: list[dict]) -> list[list]:
 
 def run_liquidity():
     start = TODAY.replace(year=TODAY.year - 3).isoformat()
-    tga_rows = []
-    for page in range(1, 8):
-        batch = fiscal_get("/v1/accounting/dts/operating_cash_balance",
-                           {"filter": f"record_date:gte:{start}", "sort": "-record_date",
-                            "page[size]": "1000", "page[number]": str(page)})
-        tga_rows += batch
-        if len(batch) < 1000:
-            break
+    tga_rows = fiscal_get_all("/v1/accounting/dts/operating_cash_balance",
+                              {"filter": f"record_date:gte:{start}", "sort": "-record_date", "page[size]": "1000"})
     tga = parse_tga(tga_rows)
     debt_rows = fiscal_get("/v2/accounting/od/debt_to_penny",
                            {"filter": f"record_date:gte:{start}", "sort": "-record_date", "page[size]": "1000",
