@@ -23,6 +23,7 @@ concurrency:
 jobs:
   update:
     runs-on: ubuntu-latest
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@v4
 
@@ -30,8 +31,16 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install websocket client (for the AIS snapshot)
-        run: pip install websockets
+      - name: Install websocket client (AIS snapshot) and a fast JSON parser (SEC bulk files)
+        run: pip install websockets orjson
+
+      # State for the all-company build (bulk-file extracts, Form 4 archive, 13F tables, SPLC graph), carried between runs.
+      - name: Restore all-company state
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.ucache
+          key: universe-${{ github.run_id }}
+          restore-keys: universe-
 
       - name: Fetch data
         env:
@@ -44,6 +53,22 @@ jobs:
           # Optional: free key from openfigi.com raises CUSIP->ticker mapping limits for OWN
           OPENFIGI_API_KEY: ${{ secrets.OPENFIGI_API_KEY }}
         run: python scripts/fetch_data.py
+
+      # Every SEC-registered ticker -> data/u/ (served by Pages, not committed). Time-boxed; never blocks the deploy.
+      - name: Build all-company files
+        continue-on-error: true
+        env:
+          SEC_USER_AGENT: ${{ vars.SEC_USER_AGENT }}
+          OPENFIGI_API_KEY: ${{ secrets.OPENFIGI_API_KEY }}
+          UNIVERSE_MINUTES: "85"
+        run: python scripts/universe.py
+
+      - name: Save all-company state
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.ucache
+          key: universe-${{ github.run_id }}
 
       - name: Commit data
         run: |

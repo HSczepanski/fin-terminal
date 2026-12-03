@@ -15,9 +15,10 @@ let state = { ticker: store.get('ticker', 'AAPL') };
 let charts = [];
 
 // ------------------------------------------------------------------ data
+const BUST = Math.floor(Date.now() / 300000);
 async function loadData() {
   if (window.__DATA__) { Object.assign(D, window.__DATA__); return; }
-  const bust = Math.floor(Date.now() / 300000);
+  const bust = BUST;
   await Promise.all(FILES.map(async f => {
     try {
       const r = await fetch(`data/${f}.json?v=${bust}`);
@@ -28,7 +29,32 @@ async function loadData() {
 const localImports = () => store.get('imports', []);
 const allSeries = () => [...(D.macro?.series || []), ...(D.ecb?.series || []), ...(D.imports?.series || []), ...localImports()];
 const series = id => allSeries().find(s => s.id === id);
-const company = t => (D.filings?.companies || []).find(c => c.ticker === String(t).toUpperCase());
+// Every SEC-registered ticker: per-ticker files built by scripts/universe.py (data/u/), loaded on demand.
+const U = { co: {}, idx: null, idxP: null, comp: {}, wire: undefined };
+const normT = t => String(t || '').toUpperCase().replace(/^[A-Z]+:/, '').replace(/[./]/g, '-');
+const inWatch = t => (D.filings?.companies || []).some(c => c.ticker === normT(t));
+function loadIdx() {
+  if (PREVIEW) return Promise.resolve(null);
+  if (!U.idxP) U.idxP = fetch(`data/u/tickers.json?v=${BUST}`).then(r => r.ok ? r.json() : null).then(j => { U.idx = j ? new Map(j.rows.map(r => [r[0], r])) : null; return U.idx; }).catch(() => null);
+  return U.idxP;
+}
+async function loadCo(t) {
+  const T = normT(t);
+  if (PREVIEW || T in U.co) return U.co[T];
+  try { const r = await fetch(`data/u/co/${encodeURIComponent(T)}.json?v=${BUST}`); U.co[T] = r.ok ? await r.json() : null; } catch { U.co[T] = null; }
+  return U.co[T];
+}
+const company = t => (D.filings?.companies || []).find(c => c.ticker === normT(t)) || U.co[normT(t)]?.co || null;
+const ownRec = t => D.ownership?.companies?.[normT(t)] || U.co[normT(t)]?.own || null;
+const splcRec = t => D.splc?.companies?.[normT(t)] || U.co[normT(t)]?.splc || null;
+const coSrc = t => inWatch(t) ? src(D.filings) : src({ source: 'SEC EDGAR bulk data (submissions + XBRL companyfacts)', source_url: 'https://www.sec.gov/search-filings/edgar-application-programming-interfaces', updated: U.co[normT(t)]?.built });
+// Why a ticker has no company data: not an SEC registrant, or the all-company files aren't built yet.
+function coMissing(t) {
+  const T = normT(t);
+  if (U.idx && !U.idx.has(T)) return `<b>${esc(T)}</b> isn't a ticker on the SEC's company list, so there are no SEC filings to show. Foreign listings that don't file with the SEC aren't covered; charts and quotes still work in <a data-go="GP ${esc(T)}" href="#">GP</a>. If this is a U.S. stock, check the symbol (share classes use a dash, e.g. BRK-B).`;
+  if (U.idx && U.idx.has(T)) return `<b>${esc(T)}</b> (${esc(U.idx.get(T)[1])}) is on the SEC list, but its file hasn't been built yet. The all-company build fills in over its first few runs; type <a data-go="SRC" href="#">SRC</a> for progress.`;
+  return `Company data for <b>${esc(T)}</b> isn't available yet. The all-company files are built by the scheduled pipeline; type <a data-go="SRC" href="#">SRC</a> for status.`;
+}
 const rate = type => (D.rates?.rates || []).find(r => r.type === type);
 
 // ------------------------------------------------------------------ formatting
@@ -271,8 +297,8 @@ V.DES = (el, t) => {
       <dt>Industry</dt><dd>${esc(co.sic_desc || '—')} <span class="muted">SIC ${esc(co.sic || '')}</span></dd>
       <dt>Exchange</dt><dd>${esc(co.exchange || '—')}</dd><dt>FY end</dt><dd>${co.fiscal_year_end ? MON[+co.fiscal_year_end.slice(0, 2) - 1] + ' ' + +co.fiscal_year_end.slice(2) : '—'}</dd>
       <dt>Incorporated</dt><dd>${esc(co.state_inc || '—')}</dd></dl>${keyFin(co)}`
-      : `<div class="note">${esc(t)} isn't in the EDGAR watchlist. Add it to <b>WATCHLIST</b> in scripts/config.py to pull its filings and XBRL financials here.</div>`,
-      { foot: co ? src(D.filings) : '' })
+      : `<div class="note">${coMissing(t)}</div>`,
+      { foot: co ? coSrc(t) : '' })
   + panel('RECENT FILINGS', co ? filingTable(co.filings.slice(0, 8)) : `<a href="https://www.sec.gov/edgar/browse/?CIK=${encodeURIComponent(t)}" target="_blank" rel="noopener">Open ${esc(t)} on EDGAR ›</a>`, { right: co ? `<a data-go="CF ${esc(t)}" href="#cf-${esc(t.toLowerCase())}">CF ›</a>` : '' })
   + (PREVIEW ? '' : panel('PROFILE', '<div id="d-prof" class="tv" style="height:380px"></div>') + panel('FUNDAMENTALS (TradingView)', '<div id="d-fin" class="tv" style="height:480px"></div>'))
   + panel('LINKS', tickerLinks(t))
@@ -298,7 +324,8 @@ function keyFin(co) {
 
 V.FA = (el, t, mode = 'annual') => {
   const co = company(t);
-  if (!co) { el.innerHTML = head(`FA ${esc(t)}`) + `<div class="panel"><div class="body note">${esc(t)} isn't in the EDGAR watchlist. Add it to WATCHLIST in scripts/config.py. Watchlist: ${(D.filings?.companies || []).map(c => `<a data-go="FA ${c.ticker}" href="#fa-${c.ticker.toLowerCase()}">${c.ticker}</a>`).join(' ') || '—'}</div></div>`; return; }
+  if (!co) { el.innerHTML = head(`FA ${esc(t)}`) + `<div class="panel"><div class="body note">${coMissing(t)}</div></div>`; return; }
+  if (!Object.keys(co.financials || {}).length) { el.innerHTML = head(`FA ${esc(t)}`, esc(co.name)) + `<div class="panel"><div class="body note">${esc(co.name)} has no US-GAAP XBRL financials in SEC data. That's typical for funds, trusts, shell companies and foreign issuers reporting under IFRS. Try <a data-go="CF ${esc(t)}" href="#">CF</a> for its filings or <a data-go="DES ${esc(t)}" href="#">DES</a> for TradingView fundamentals.</div></div>`; return; }
   const F = k => finSeries(co, k, mode);
   const rev = F('revenue'), ni = F('net_income'), oi = F('operating_income'), eps = F('eps_diluted'), cfo = F('cfo'), capex = F('capex');
   const cash = F('cash'), assets = F('total_assets'), debt = F('lt_debt'), eq = F('equity');
@@ -321,7 +348,7 @@ V.FA = (el, t, mode = 'annual') => {
     + `<div class="tabs"><button class="${mode === 'annual' ? 'on' : ''}" data-fa="annual">Annual</button><button class="${mode === 'quarterly' ? 'on' : ''}" data-fa="quarterly">Quarterly</button></div>`
     + `<div class="grid">`
     + panel('FINANCIALS · SEC XBRL', `<div class="tablewrap"><table><tr><th>Period ended</th>${cols.map(c => `<th class="r">${fdate(c, 'my')}</th>`).join('')}</tr>${rows.map(([n, f]) => `<tr><td class="${n.startsWith('  ') ? 'muted' : ''}">${esc(n.trim())}</td>${cols.map(c => `<td class="r">${f(c)}</td>`).join('')}</tr>`).join('')}</table></div>
-      <div class="note" style="margin-top:8px">Quarterly columns show discrete 3-month periods as filed in 10-Qs; fiscal Q4 is usually only reported inside the 10-K. Balance-sheet items appear where a filing reports that period-end date.</div>`, { cls: 'full', foot: `${src(D.filings)} · XBRL tags: ${esc(tags)}` })
+      <div class="note" style="margin-top:8px">Quarterly columns show discrete 3-month periods as filed in 10-Qs; fiscal Q4 is usually only reported inside the 10-K. Balance-sheet items appear where a filing reports that period-end date.</div>`, { cls: 'full', foot: `${coSrc(t)} · XBRL tags: ${esc(tags)}` })
     + panel('REVENUE vs NET INCOME', '<div id="fa-ch"></div>', { cls: 'full' })
     + `</div>`;
   chart($('#fa-ch', el), { height: 220, series: [{ name: 'Revenue', data: cols.map(c => [c, rev[c] ?? null]) }, { name: 'Net income', data: cols.map(c => [c, ni[c] ?? null]) }], yFmt: v => fmtUSD(v).replace('.00', ''), tipFmt: fmtUSD, zero: true });
@@ -338,7 +365,7 @@ function filingTable(list, withTicker = false) {
 V.CF = (el, t) => {
   const co = company(t);
   el.innerHTML = head(`CF ${esc(t)}`, co ? esc(co.name) + ' · SEC filings' : 'SEC filings')
-    + `<div class="grid">${panel('FILINGS', co ? filingTable(co.filings) : `<div class="note">${esc(t)} isn't in the watchlist.</div>`, { cls: 'full', foot: co ? `${src(D.filings)} · <a href="${esc(co.edgar_url)}" target="_blank" rel="noopener">Full EDGAR history</a>` : '' })}
+    + `<div class="grid">${panel('FILINGS', co ? filingTable(co.filings) : `<div class="note">${coMissing(t)}</div>`, { cls: 'full', foot: co ? `${coSrc(t)} · <a href="${esc(co.edgar_url)}" target="_blank" rel="noopener">Full EDGAR history</a>` : '' })}
       ${panel('SEARCH EDGAR', `<div class="links"><a href="https://www.sec.gov/edgar/browse/?CIK=${encodeURIComponent(t)}" target="_blank" rel="noopener">Company filings</a><a href="https://www.sec.gov/edgar/search/#/q=%22${encodeURIComponent(t)}%22" target="_blank" rel="noopener">Full-text search</a><a href="https://www.sec.gov/cgi-bin/own-disp?action=getissuer&CIK=${co ? co.cik : ''}" target="_blank" rel="noopener">Insider (Form 4)</a></div>`)}</div>`;
 };
 
@@ -493,7 +520,7 @@ V.N = tvFull('N', 'TOP NEWS', 'timeline', { feedMode: 'all_symbols', displayMode
 V.SRC = (el) => {
   const m = D.meta?.sources || {};
   const names = { fred: 'FRED macro & rates', curve: 'Treasury yield curve', auctions: 'Treasury auctions', rates: 'NY Fed reference rates', fomc: 'FOMC calendar', edgar: 'SEC EDGAR filings & XBRL',
-    liquidity: 'Treasury cash (TGA) & debt', cot: 'CFTC Commitments of Traders', ecb: 'ECB Data Portal', fednews: 'Fed press & speeches (RSS)', fredcal: 'FRED release calendar (optional key)', imports: 'Investing.com CSV imports', portwatch: 'IMF PortWatch chokepoints', ships: 'AIS tanker snapshot (optional key)', ownership: 'Ownership: 13F, Form 4, 13D/G, GLEIF, Ex-21', splc: 'Supply chain: XBRL concentrations + full-text search' };
+    liquidity: 'Treasury cash (TGA) & debt', cot: 'CFTC Commitments of Traders', ecb: 'ECB Data Portal', fednews: 'Fed press & speeches (RSS)', fredcal: 'FRED release calendar (optional key)', imports: 'Investing.com CSV imports', portwatch: 'IMF PortWatch chokepoints', ships: 'AIS tanker snapshot (optional key)', ownership: 'Ownership: 13F, Form 4, 13D/G, GLEIF, Ex-21', splc: 'Supply chain: XBRL concentrations + full-text search', universe: 'All SEC companies: DES/FA/CF/COMP/OWN/SPLC/INS' };
   el.innerHTML = head('SRC', 'Data sources & pipeline status')
     + `<div class="grid">${panel('PIPELINE STATUS', `<table><tr><th>Feed</th><th>Status</th><th>Last run</th><th>Detail</th></tr>${Object.keys(names).map(k => { const s = m[k];
         return `<tr><td>${names[k]}</td><td class="${s ? (s.ok ? 'up' : s.ok === null ? 'amber' : 'down') : 'muted'}">${s ? (s.ok ? 'OK' : s.ok === null ? 'OFF' : 'FAILED') : 'not run'}</td><td class="muted">${s ? ago(s.at) : '—'}</td><td class="muted" style="white-space:normal">${esc(s?.msg || '')}${s && !s.ok && s.last_ok ? ' · last good ' + ago(s.last_ok) : ''}</td></tr>`; }).join('')}</table>`,
@@ -517,6 +544,8 @@ V.SRC = (el) => {
       <tr><td><a href="https://www.sec.gov/dera/data/form-13f" target="_blank" rel="noopener">SEC 13F data sets</a></td><td style="white-space:normal">Institutional holders and quarter-over-quarter changes (OWN)</td><td>Quarterly</td></tr>
       <tr><td><a href="https://www.gleif.org/en/lei-data/access-and-use-lei-data/level-2-data-who-owns-whom" target="_blank" rel="noopener">GLEIF Level 2</a></td><td style="white-space:normal">Corporate parents and subsidiaries worldwide (OWN)</td><td>Weekly pull</td></tr>
       <tr><td><a href="https://www.sec.gov/edgar/search/" target="_blank" rel="noopener">SEC XBRL + full-text search</a></td><td style="white-space:normal">Disclosed major customers and suppliers (SPLC)</td><td>Weekly rebuild</td></tr>
+      <tr><td><a href="https://www.sec.gov/search-filings/edgar-application-programming-interfaces" target="_blank" rel="noopener">SEC bulk data</a></td><td style="white-space:normal">Every SEC-registered ticker: profile, filings, XBRL financials (submissions.zip, companyfacts.zip); Form 4 XML; 13D/13G via EDGAR full-index; CUSIP↔ticker via fails-to-deliver files</td><td>Daily, incremental</td></tr>
+      <tr><td><a href="https://www.sec.gov/data-research/financial-statement-notes-data-sets" target="_blank" rel="noopener">SEC Financial Statement &amp; Notes</a></td><td style="white-space:normal">Every filer's tagged customer/supplier concentrations: the market-wide SPLC graph</td><td>Monthly</td></tr>
       <tr><td>Finviz / Koyfin</td><td style="white-space:normal">Screening & comps cross-checks</td><td>Per-ticker links (no free API)</td></tr>
       </table>`, { cls: 'full' })}</div>`;
 };
@@ -641,7 +670,8 @@ V.CORR = (el, _a, win = 63, pair = null) => {
 };
 
 // ------------------------------------------------------------------ comps (SEC XBRL)
-V.COMP = (el, _a, sortKey = 'rev', dir = -1) => {
+V.COMP = (el, a, sortKey = 'rev', dir = -1) => {
+  if (a && !PREVIEW) return compPeers(el, normT(a), sortKey, dir);
   const cos = D.filings?.companies || [];
   if (!cos.length) { el.innerHTML = head('COMP', 'Comparable companies') + missing('EDGAR'); return; }
   const lastA = (co, k) => { const a = co.financials?.[k]?.annual || []; return a.length ? a[a.length - 1] : null; };
@@ -667,6 +697,33 @@ V.COMP = (el, _a, sortKey = 'rev', dir = -1) => {
       { cls: 'full', foot: src(D.filings) + ' · edit WATCHLIST in scripts/config.py to change the peer set' })}</div>`;
   el.querySelectorAll('[data-sort]').forEach(th => th.onclick = e => { e.stopPropagation(); const k = th.dataset.sort; V.COMP(el, null, k, k === sortKey ? -dir : -1); });
 };
+// COMP <ticker>: every SEC filer in the same SIC industry, from data/u/comp/<sic>.json
+async function compPeers(el, T, sortKey, dir) {
+  el.innerHTML = head(`COMP ${esc(T)}`, 'Industry peers') + '<div class="note" style="padding:20px">Loading…</div>';
+  await loadIdx();
+  const row = U.idx?.get(T), sic = row?.[4] || company(T)?.sic;
+  if (!el.isConnected || fromHash().fn !== 'COMP') return;
+  if (!sic) { el.innerHTML = head(`COMP ${esc(T)}`, 'Industry peers') + `<div class="panel"><div class="body note">${U.idx && !row ? coMissing(T) : `No industry (SIC) code on file for ${esc(T)} yet.`}</div></div>`; return; }
+  if (!(sic in U.comp)) { try { const r = await fetch(`data/u/comp/${sic}.json?v=${BUST}`); U.comp[sic] = r.ok ? await r.json() : null; } catch { U.comp[sic] = null; } }
+  const P = U.comp[sic];
+  if (!el.isConnected || fromHash().fn !== 'COMP') return;
+  if (!P?.rows?.length) { el.innerHTML = head(`COMP ${esc(T)}`, 'Industry peers') + `<div class="panel"><div class="body note">No peers with XBRL financials in SIC ${esc(sic)} yet.</div></div>`; return; }
+  let rows = P.rows.map(r => ({ t: r[0], name: r[1], fy: r[2], rev: r[3], g: r[4], om: r[5], nm: r[6], fcfm: r[7], de: r[8], netcash: r[9], eps: r[10] }));
+  const byRev = [...rows].sort((x, y) => (y.rev ?? -1) - (x.rev ?? -1)), top = byRev.slice(0, 40);
+  if (!top.some(r => r.t === T)) { const me = rows.find(r => r.t === T); if (me) top.push(me); }
+  rows = top.sort((x, y) => ((x[sortKey] ?? -Infinity) > (y[sortKey] ?? -Infinity) ? 1 : -1) * dir);
+  const cols = [['t', 'Ticker'], ['rev', 'Revenue'], ['g', 'Growth'], ['om', 'Op mgn'], ['nm', 'Net mgn'], ['fcfm', 'FCF mgn'], ['de', 'LTD/Eq'], ['netcash', 'Net cash'], ['eps', 'EPS'], ['fy', 'FY end']];
+  const pc = v => v == null ? '—' : `<span class="${cls(v)}">${num(v, 1)}%</span>`;
+  const med = k => { const v = rows.map(r => r[k]).filter(x => x != null).sort((x, y) => x - y); return v.length ? v[Math.floor(v.length / 2)] : null; };
+  el.innerHTML = head(`COMP ${esc(T)}`, `${esc(P.sic_desc || 'SIC ' + sic)} · ${P.rows.length} SEC filers · largest ${Math.min(40, P.rows.length)} by revenue · tap a header to sort`)
+    + `<div class="grid">${panel(`INDUSTRY PEERS · SIC ${esc(sic)}`, `<div class="tablewrap"><table><tr>${cols.map(([k, l]) => `<th class="${k === 't' ? '' : 'r'} click" data-sort="${k}" style="cursor:pointer">${l}${k === sortKey ? (dir < 0 ? ' ▼' : ' ▲') : ''}</th>`).join('')}</tr>
+      ${rows.map(r => `<tr class="click" data-go="FA ${esc(r.t)}"${r.t === T ? ' style="background:#1a1200"' : ''}><td class="amber" title="${esc(r.name)}">${esc(r.t)}</td><td class="r">${fmtUSD(r.rev)}</td><td class="r">${pc(r.g)}</td><td class="r">${pc(r.om)}</td><td class="r">${pc(r.nm)}</td><td class="r">${pc(r.fcfm)}</td>
+        <td class="r">${r.de == null ? '—' : num(r.de, 2) + 'x'}</td><td class="r ${cls(r.netcash)}">${fmtUSD(r.netcash)}</td><td class="r">${r.eps == null ? '—' : '$' + num(r.eps)}</td><td class="r muted">${fdate(r.fy, 'my')}</td></tr>`).join('')}
+      <tr><td class="muted">Median</td><td class="r muted">${fmtUSD(med('rev'))}</td>${['g', 'om', 'nm', 'fcfm'].map(k => `<td class="r muted">${med(k) == null ? '—' : num(med(k), 1) + '%'}</td>`).join('')}<td class="r muted">${med('de') == null ? '—' : num(med('de'), 2) + 'x'}</td><td></td><td></td><td></td></tr>
+      </table></div><div class="note" style="margin-top:6px">Peers share ${esc(T)}'s SEC industry code (SIC), which is broad. Latest fiscal year from XBRL; fiscal years differ (see FY end). Valuation multiples need prices: cross-check on Finviz or Koyfin.</div>`,
+      { cls: 'full', foot: 'Source: SEC EDGAR bulk XBRL companyfacts · <a data-go="COMP" href="#">Watchlist comps ›</a>' })}</div>`;
+  el.querySelectorAll('[data-sort]').forEach(th => th.onclick = e => { e.stopPropagation(); const k = th.dataset.sort; compPeers(el, T, k, k === sortKey ? -dir : -1); });
+}
 
 // ------------------------------------------------------------------ Investing.com CSV import
 function parseInvestingCSV(text) {
@@ -928,9 +985,10 @@ V.OWN = async (el, t) => {
   el.innerHTML = head(`OWN ${esc(t)}`, 'Ownership') + '<div class="note" style="padding:20px">Loading…</div>';
   await ensureData([['ownership', 'data/ownership.json']]);
   if (!el.isConnected || fromHash().fn !== 'OWN') return;
-  const O = D.ownership, keys = Object.keys(O?.companies || {});
-  const o = O?.companies?.[String(t).toUpperCase()];
-  if (!o) { el.innerHTML = head(`OWN ${esc(t)}`, 'Ownership') + tickerPicker('OWN', keys, t) + `<div class="panel"><div class="body note">${O ? `${esc(t)} isn't in the watchlist. Add it to WATCHLIST in scripts/config.py.` : 'Ownership data not built yet. Type SRC for pipeline status.'}</div></div>`; return; }
+  const O = D.ownership?.companies?.[normT(t)] ? D.ownership : { source: 'SEC EDGAR (13F data sets, Forms 4, 13D/13G via full-index, 10-K Ex-21)', source_url: 'https://www.sec.gov/dera/data/form-13f', updated: U.co[normT(t)]?.built };
+  const keys = Object.keys(D.ownership?.companies || {});
+  const o = ownRec(t);
+  if (!o) { el.innerHTML = head(`OWN ${esc(t)}`, 'Ownership') + tickerPicker('OWN', keys, t) + `<div class="panel"><div class="body note">${coMissing(t)}</div></div>`; return; }
   const I = o.inst, ins = o.insiders, g = o.gleif, ex = o.ex21;
   const holderRow = r => `<tr><td style="white-space:normal">${esc(r[0])}</td><td class="r">${fmtSh(r[2])}</td><td class="r hide-sm">${r[4] == null ? '—' : num(r[4], 2) + '%'}</td><td class="r hide-sm">${fmtUSD(r[3])}</td><td class="r">${fmtShChg(r[5])}${r[6] ? ` <span class="pill${r[6] === 'new' ? ' sep' : ''}">${r[6]}</span>` : ''}</td></tr>`;
   const net = ins ? ins.summary.buy_value - ins.summary.sell_value : null;
@@ -949,20 +1007,55 @@ V.OWN = async (el, t) => {
       <div class="note" style="margin-top:6px">From the SEC's quarterly 13F data sets (managers with $100M+ in US equities). Positions are as of quarter-end and filed up to 45 days later. Excludes options. % out uses the latest cover-page share count${o.shares_out ? ` (${fmtSh(o.shares_out)})` : ''}. Share class CUSIP ${esc(I.cusip)}.</div>` : missing('13F'), { cls: 'span2' })
   + panel('BIGGEST BUYERS · QoQ', I?.buyers?.length ? `<table>${I.buyers.map(r => `<tr><td style="white-space:normal">${esc(r[0])}</td><td class="r">${fmtShChg(r[5])}</td></tr>`).join('')}</table>` : '<div class="note">None reported.</div>')
   + panel('BIGGEST SELLERS · QoQ', I?.sellers?.length ? `<table>${I.sellers.map(r => `<tr><td style="white-space:normal">${esc(r[0])}${r[6] === 'exited' ? ' <span class="pill">exited</span>' : ''}</td><td class="r">${fmtShChg(r[5])}</td></tr>`).join('')}</table>` : '<div class="note">None reported.</div>')
-  + panel('INSIDER TRANSACTIONS · FORM 4', ins?.rows?.length ? `<div class="note" style="margin-bottom:6px">Last 90 days, open market: bought ${fmtUSD(ins.summary.buy_value)}, sold ${fmtUSD(ins.summary.sell_value)}.</div><div class="tablewrap"><table><tr><th>Date</th><th>Insider</th><th>Type</th><th class="r">Shares</th><th class="r hide-sm">Price</th><th class="r hide-sm">Value</th><th class="r hide-sm">Owned after</th></tr>
+  + panel('INSIDER TRANSACTIONS · FORM 4', ins?.rows?.length ? `<div class="note" style="margin-bottom:6px">Last 90 days, open market: bought ${fmtUSD(ins.summary.buy_value)}, sold ${fmtUSD(ins.summary.sell_value)}.${backfill(ins)}</div><div class="tablewrap"><table><tr><th>Date</th><th>Insider</th><th>Type</th><th class="r">Shares</th><th class="r hide-sm">Price</th><th class="r hide-sm">Value</th><th class="r hide-sm">Owned after</th></tr>
       ${ins.rows.slice(0, 40).map(x => `<tr><td>${fdate(x.date)}</td><td style="white-space:normal"><a href="${esc(x.url)}" target="_blank" rel="noopener">${esc(x.owner)}</a><div class="muted">${esc(x.role)}</div></td>
         <td class="${x.code === 'P' ? 'up' : x.code === 'S' ? 'down' : 'muted'}">${esc(TX_CODES[x.code] || x.code)}</td><td class="r">${x.ad === 'D' ? '-' : ''}${fmtSh(x.shares)}</td><td class="r hide-sm">${x.price ? '$' + num(x.price, 2) : '—'}</td>
-        <td class="r hide-sm">${x.price && x.shares ? fmtUSD(x.price * x.shares) : '—'}</td><td class="r hide-sm">${fmtSh(x.after)}</td></tr>`).join('')}</table></div>` : '<div class="note">No Form 4 filings in the look-back window.</div>', { cls: 'span2', foot: 'Codes: Buy/Sale = open-market (P/S). Awards, exercises and tax withholding are compensation-related.' })
+        <td class="r hide-sm">${x.price && x.shares ? fmtUSD(x.price * x.shares) : '—'}</td><td class="r hide-sm">${fmtSh(x.after)}</td></tr>`).join('')}</table></div>` : `<div class="note">No Form 4 filings in the look-back window.${backfill(ins)}</div>`, { cls: 'span2', foot: 'Codes: Buy/Sale = open-market (P/S). Awards, exercises and tax withholding are compensation-related.' })
   + panel('5%+ HOLDERS · 13D / 13G', o.beneficial?.length ? `<table>${o.beneficial.map(b => `<tr><td>${fdate(b.filed, 'mdy')}</td><td style="white-space:normal"><a href="${esc(b.url)}" target="_blank" rel="noopener">${esc(b.holder || 'View filing')}</a></td><td class="muted">${esc(b.form.replace('SCHEDULE ', 'SC '))}</td></tr>`).join('')}</table>
       <div class="note" style="margin-top:6px">13D = active intent; 13G = passive. Amendments (/A) update the stake.</div>` : '<div class="note">No recent 13D/13G filings on this company.</div>')
-  + panel('CORPORATE STRUCTURE', `${g ? `<dl class="kv"><dt>Legal name</dt><dd>${esc(g.legal_name)}</dd><dt>LEI</dt><dd><a href="${esc(g.url)}" target="_blank" rel="noopener">${esc(g.lei)}</a></dd><dt>Jurisdiction</dt><dd>${esc(g.jurisdiction || '—')}</dd>
+  + panel('CORPORATE STRUCTURE', `<div id="own-gleif">${g ? `<dl class="kv"><dt>Legal name</dt><dd>${esc(g.legal_name)}</dd><dt>LEI</dt><dd><a href="${esc(g.url)}" target="_blank" rel="noopener">${esc(g.lei)}</a></dd><dt>Jurisdiction</dt><dd>${esc(g.jurisdiction || '—')}</dd>
         <dt>Ultimate parent</dt><dd>${g.ultimate_parent ? esc(g.ultimate_parent.name) : 'None reported (top of group)'}</dd><dt>Subsidiaries with LEIs</dt><dd>${num(g.children.total, 0)}</dd></dl>
-        ${g.children.by_country.length ? `<div class="note" style="margin:8px 0 4px">By country (GLEIF)</div>${barList(g.children.by_country.slice(0, 10))}` : ''}` : '<div class="note">No GLEIF record matched. Pin one in LEI_OVERRIDES in config.py.</div>'}
+        ${g.children.by_country.length ? `<div class="note" style="margin:8px 0 4px">By country (GLEIF)</div>${barList(g.children.by_country.slice(0, 10))}` : ''}` : o.universe ? '<div class="note">Looking up GLEIF…</div>' : '<div class="note">No GLEIF record matched. Pin one in LEI_OVERRIDES in config.py.</div>'}</div>
       ${ex ? `<div class="note" style="margin:10px 0 4px">10-K Exhibit 21: ${num(ex.count, 0)} subsidiaries listed (<a href="${esc(ex.url)}" target="_blank" rel="noopener">filed ${fdate(ex.filed, 'mdy')}</a>)</div>${barList(ex.by_jurisdiction.slice(0, 10))}
         <details style="margin-top:6px"><summary class="note" style="cursor:pointer">Show subsidiaries</summary><table>${ex.rows.slice(0, 150).map(r => `<tr><td style="white-space:normal">${esc(r[0])}</td><td class="muted">${esc(r[1])}</td></tr>`).join('')}</table></details>` : ''}`,
       { cls: 'span2', foot: 'GLEIF Level 2 covers accounting-consolidation parents and children that hold LEIs. Exhibit 21 is the company\'s own list of significant subsidiaries.' })
   + `</div>`;
+  if (!g && o.universe) gleifLive(o.name, $('#own-gleif', el));
 };
+function backfill(ins) {
+  if (!ins?.since) return '';
+  const lag = (Date.now() - new Date(ins.since)) / 864e5;
+  return lag < 85 ? ` <span class="muted">The market-wide Form 4 archive is still backfilling: filings before ${fdate(ins.since, 'mdy')} may be incomplete.</span>` : '';
+}
+// GLEIF (Legal Entity Identifier) parent / subsidiary lookup, straight from the browser for any company.
+const jsNorm = s => { const SUF = new Set(['INC', 'INCORPORATED', 'CORP', 'CORPORATION', 'CO', 'COMPANY', 'LTD', 'LIMITED', 'PLC', 'LLC', 'LP', 'SA', 'AG', 'NV', 'SE', 'THE', 'DEL', 'NEW', 'HOLDINGS', 'HLDGS', 'COM', 'CL', 'CLASS', 'A', 'B', 'C', 'TR']);
+  const t = String(s || '').toUpperCase().replace(/\/[A-Z]{2}\//g, ' ').replace(/&/g, ' ').replace(/'/g, '').split(/[^A-Z0-9]+/).filter(Boolean);
+  while (t.length && SUF.has(t[t.length - 1])) t.pop(); return t.filter(x => x !== 'THE').join(''); };
+async function gleifLive(name, box) {
+  if (!box || !name) return;
+  const api = 'https://api.gleif.org/api/v1', j = async u => { const r = await fetch(api + u, { headers: { Accept: 'application/vnd.api+json' } }); if (!r.ok) throw new Error(r.status); return r.json(); };
+  const fallback = `<div class="note">No GLEIF match found automatically. <a href="https://search.gleif.org/#/search/simpleSearch=${encodeURIComponent(name)}" target="_blank" rel="noopener">Search GLEIF for ${esc(name)} ›</a></div>`;
+  try {
+    const want = jsNorm(name), clean = name.replace(/\s*\/[A-Z]{2}\/\s*/g, ' ').trim();
+    let rec = null;
+    for (const q of [`filter[entity.legalName]=${encodeURIComponent(clean)}`, `filter[fulltext]=${encodeURIComponent(clean)}`]) {
+      const res = await j(`/lei-records?${q}&page[size]=25`);
+      rec = (res.data || []).find(r => jsNorm(r.attributes?.entity?.legalName?.name) === want && r.attributes?.registration?.status !== 'LAPSED') || (res.data || []).find(r => jsNorm(r.attributes?.entity?.legalName?.name) === want);
+      if (rec) break;
+    }
+    if (!box.isConnected) return;
+    if (!rec) { box.innerHTML = fallback; return; }
+    const lei = rec.id, a = rec.attributes;
+    const [kids, par] = await Promise.all([j(`/lei-records/${lei}/ultimate-children?page[size]=200`).catch(() => null), j(`/lei-records/${lei}/ultimate-parent`).catch(() => null)]);
+    const total = kids?.meta?.pagination?.total ?? (kids?.data || []).length, by = {};
+    (kids?.data || []).forEach(c => { const cc = c.attributes?.entity?.legalAddress?.country || '?'; by[cc] = (by[cc] || 0) + 1; });
+    const ctry = Object.entries(by).sort((x, y) => y[1] - x[1]);
+    if (!box.isConnected) return;
+    box.innerHTML = `<dl class="kv"><dt>Legal name</dt><dd>${esc(a.entity.legalName.name)}</dd><dt>LEI</dt><dd><a href="https://search.gleif.org/#/record/${lei}" target="_blank" rel="noopener">${lei}</a></dd><dt>Jurisdiction</dt><dd>${esc(a.entity.jurisdiction || '—')}</dd>
+      <dt>Ultimate parent</dt><dd>${par?.data ? esc(par.data.attributes.entity.legalName.name) : 'None reported (top of group)'}</dd><dt>Subsidiaries with LEIs</dt><dd>${num(total, 0)}</dd></dl>
+      ${ctry.length ? `<div class="note" style="margin:8px 0 4px">By country (GLEIF${total > 200 ? ', first 200' : ''})</div>${barList(ctry.slice(0, 10))}` : ''}`;
+  } catch { if (box.isConnected) box.innerHTML = fallback; }
+}
 function barList(pairs) {
   const max = Math.max(1, ...pairs.map(p => p[1]));
   return `<table>${pairs.map(([k, v]) => `<tr><td style="width:40%">${esc(k)}</td><td><span style="display:inline-block;height:8px;width:${Math.max(2, v / max * 100)}%;background:var(--amber-dim)"></span></td><td class="r" style="width:1%">${v}</td></tr>`).join('')}</table>`;
@@ -972,16 +1065,20 @@ V.SPLC = async (el, t) => {
   el.innerHTML = head(`SPLC ${esc(t)}`, 'Supply chain') + '<div class="note" style="padding:20px">Loading…</div>';
   await ensureData([['splc', 'data/splc.json']]);
   if (!el.isConnected || fromHash().fn !== 'SPLC') return;
-  const S = D.splc, keys = Object.keys(S?.companies || {});
-  const s = S?.companies?.[String(t).toUpperCase()];
-  if (!s) { el.innerHTML = head(`SPLC ${esc(t)}`, 'Supply chain') + tickerPicker('SPLC', keys, t) + `<div class="panel"><div class="body note">${S ? `${esc(t)} isn't in the watchlist. Add it to WATCHLIST in scripts/config.py.` : 'Supply-chain data not built yet. Type SRC for pipeline status.'}</div></div>`; return; }
+  const keys = Object.keys(D.splc?.companies || {});
+  const s = splcRec(t);
+  const S = D.splc?.companies?.[normT(t)] ? D.splc : { source: 'SEC Financial Statement & Notes data sets (every filer\'s tagged concentration-risk facts)', source_url: 'https://www.sec.gov/data-research/financial-statement-notes-data-sets', updated: U.co[normT(t)]?.built };
+  if (!s) { el.innerHTML = head(`SPLC ${esc(t)}`, 'Supply chain') + tickerPicker('SPLC', keys, t) + `<div class="panel"><div class="body note">${coMissing(t)}</div></div>`; return; }
+  await loadIdx();
+  if (!el.isConnected || fromHash().fn !== 'SPLC') return;
+  const known = tk => keys.includes(tk) || !!U.idx?.has(tk);
   const basisLbl = b => ({ revenue: '% of revenue', receivables: '% of receivables', purchases: '% of purchases' }[b] || '%');
   const custs = s.customers || [], ownSup = s.suppliers || [], rev = s.reverse || [];
   const left = [...rev.map(r => ({ name: r.supplier, ticker: r.ticker, pct: r.pct, note: `${num(r.pct, 0)}% of their ${r.basis === 'receivables' ? 'receivables' : 'revenue'}`, short: `${num(r.pct, 0)}% of their ${r.basis === 'receivables' ? 'AR' : 'rev'}`, kind: 'rev' })),
                 ...ownSup.map(r => ({ name: r.name, ticker: r.ticker, pct: r.pct, note: `${num(r.pct, 0)}% of ${t} ${r.basis === 'purchases' ? 'purchases' : r.basis || ''}`, short: `${num(r.pct, 0)}% of buys`, kind: 'own', anon: r.anonymized }))];
   const right = custs.filter(c => c.basis !== 'receivables' || !custs.some(d => d.name === c.name && d.basis === 'revenue'))
     .map(c => ({ name: c.name, ticker: c.ticker, pct: c.pct, note: `${num(c.pct, 0)}% of ${t} ${c.basis === 'receivables' ? 'receivables' : 'revenue'}`, short: `${num(c.pct, 0)}% of ${c.basis === 'receivables' ? 'AR' : 'rev'}`, anon: c.anonymized }));
-  const link = x => x.ticker ? `<a data-go="${keys.includes(x.ticker) ? 'SPLC' : 'DES'} ${esc(x.ticker)}" href="#">${esc(x.name)}</a> <span class="muted">${esc(x.ticker)}</span>` : esc(x.name);
+  const link = x => x.ticker ? `<a data-go="${known(x.ticker) ? 'SPLC' : 'DES'} ${esc(x.ticker)}" href="#">${esc(x.name)}</a> <span class="muted">${esc(x.ticker)}</span>` : esc(x.name);
   el.innerHTML = head(`SPLC ${esc(t)}`, `${esc(s.name)} · disclosed suppliers and customers`)
   + tickerPicker('SPLC', keys, t)
   + `<div class="grid">`
@@ -989,11 +1086,12 @@ V.SPLC = async (el, t) => {
   + panel(`CUSTOMERS · DISCLOSED BY ${esc(t)}`, custs.length ? `<table><tr><th>Customer</th><th class="r">Share</th><th class="r hide-sm">Period</th></tr>${custs.map(c => `<tr><td style="white-space:normal">${link(c)}${c.anonymized ? ' <span class="pill">anonymized</span>' : ''}</td><td class="r">${num(c.pct, 1)}%<div class="muted">${basisLbl(c.basis)}</div></td><td class="r hide-sm muted">${fdate(c.end, 'my')}</td></tr>`).join('')}</table>`
       : '<div class="note">No customer concentration tagged in the latest 10-K. Companies only must disclose customers at 10%+ of revenue.</div>', { foot: s.filing ? `<a href="${esc(s.filing.url)}" target="_blank" rel="noopener">10-K filed ${fdate(s.filing.filed, 'mdy')}</a>` : '' })
   + panel(`SUPPLIERS · WHO SELLS TO ${esc(t)}`, rev.length ? `<table><tr><th>Supplier</th><th class="r">${esc(t)} share</th><th class="r hide-sm">Period</th></tr>${rev.map(r => `<tr><td style="white-space:normal">${link({ name: r.supplier, ticker: r.ticker })}<div class="muted"><a href="${esc(r.url)}" target="_blank" rel="noopener">10-K</a> · tagged as "${esc(r.label)}"</div></td><td class="r">${num(r.pct, 1)}%<div class="muted">of their ${r.basis === 'receivables' ? 'receivables' : 'revenue'}</div></td><td class="r hide-sm muted">${fdate(r.end, 'my')}</td></tr>`).join('')}</table>`
-      : `<div class="note">No other filer tagged ${esc(t)} as a major customer among the ${s.candidates_checked ?? 0} candidates checked.</div>`, { foot: `Candidates from EDGAR full-text search, confirmed in each supplier's own XBRL (${s.candidates_checked ?? 0} checked).` })
+      : s.method === 'graph' ? `<div class="note">No SEC filer's recent annual report tags ${esc(t)} by name as a major customer.</div>` : `<div class="note">No other filer tagged ${esc(t)} as a major customer among the ${s.candidates_checked ?? 0} candidates checked.</div>`,
+      { foot: s.method === 'graph' ? 'Matched across every SEC filer\'s tagged customer disclosures (exact company-name match).' : `Candidates from EDGAR full-text search, confirmed in each supplier's own XBRL (${s.candidates_checked ?? 0} checked).` })
   + (ownSup.length ? panel(`SUPPLIER CONCENTRATION · DISCLOSED BY ${esc(t)}`, `<table>${ownSup.map(c => `<tr><td style="white-space:normal">${link(c)}${c.anonymized ? ' <span class="pill">anonymized</span>' : ''}</td><td class="r">${num(c.pct, 1)}%<div class="muted">${basisLbl(c.basis)}</div></td></tr>`).join('')}</table>`) : '')
   + panel('COVERAGE', `<div class="note" style="line-height:1.6">Built only from relationships companies are required to disclose in SEC filings, typically customers at 10% or more of revenue, plus voluntary supplier concentrations. Many are anonymized ("Customer A"). Smaller relationships, private companies and non-SEC filers aren't visible here. Bloomberg's SPLC adds analyst-estimated links, which this terminal doesn't.</div>`, { foot: src(S) })
   + `</div>`;
-  drawNetwork($('#splc-net', el), t, left, right, tk => (keys.includes(tk) ? 'SPLC ' : 'DES ') + tk);
+  drawNetwork($('#splc-net', el), t, left, right, tk => (known(tk) ? 'SPLC ' : 'DES ') + tk);
 };
 function drawNetwork(box, center, left, right, goFor) {
   const draw = () => {
@@ -1077,10 +1175,13 @@ function wireTable(rows, compact = false) {
       <td style="white-space:normal"><a href="${esc(r.url)}" target="_blank" rel="noopener">${esc(r.who)}</a>${r.role ? `<div class="muted">${esc(r.role)}</div>` : ''}</td><td>${type}</td>
       ${compact ? '' : `<td class="r">${r.shares == null ? '—' : (r.ad === 'D' ? '-' : '') + fmtSh(r.shares)}</td><td class="r hide-sm">${r.price && r.shares ? fmtUSD(r.price * r.shares) : '—'}</td>`}</tr>`; }).join('')}</table></div>`;
 }
-V.INS = async (el, _a, tab = 'all') => {
+V.INS = async (el, _a, tab) => {
   el.innerHTML = head('INS', 'Insider & 5%+ holder wire') + '<div class="note" style="padding:20px">Loading…</div>';
   await ensureData([['ownership', 'data/ownership.json']]);
+  if (U.wire === undefined && !PREVIEW) { try { const r = await fetch(`data/u/wire.json?v=${BUST}`); U.wire = r.ok ? await r.json() : null; } catch { U.wire = null; } }
   if (!el.isConnected || fromHash().fn !== 'INS') return;
+  tab = tab || (U.wire?.rows?.length ? 'mkt' : 'all');
+  if (tab === 'mkt' && U.wire) return insMarket(el, U.wire);
   if (!D.ownership) { el.innerHTML = head('INS', 'Insider & 5%+ holder wire') + missing('ownership'); return; }
   const all = wireRows(), cut30 = new Date(Date.now() - 30 * 864e5).toISOString().slice(0, 10);
   const r30 = all.filter(r => r.date >= cut30), val = r => (r.shares || 0) * (r.price || 0);
@@ -1092,19 +1193,36 @@ V.INS = async (el, _a, tab = 'all') => {
         <div class="tile"><div class="n">Open-market sales</div><div class="v down">${fmtUSD(sells.reduce((a, r) => a + val(r), 0))}</div><div class="c muted">${sells.length} trades · ${new Set(sells.map(r => r.t)).size} companies</div></div>
         <div class="tile"><div class="n">13D / 13G filings</div><div class="v">${fives.length}</div><div class="c muted">${fives.filter(r => /13D/.test(r.code)).length} activist (13D)</div></div>
         <div class="tile"><div class="n">All Form 4 filings</div><div class="v">${r30.filter(r => r.kind === 'insider').length}</div><div class="c muted">incl. awards & tax withholding</div></div></div>`, { cls: 'full', foot: src(D.ownership) })}
-      ${panel('WIRE', `<div class="tabs">${[['all', 'All'], ['open', 'Open-market buys & sales'], ['5pct', '5%+ holders']].map(([k, l]) => `<button data-wt="${k}" class="${k === tab ? 'on' : ''}">${l}</button>`).join('')}</div>${wireTable(shown.slice(0, 120))}`,
+      ${panel('WIRE', `<div class="tabs">${[...(U.wire ? [['mkt', 'Market-wide']] : []), ['all', 'Watchlist: all'], ['open', 'Watchlist: buys & sales'], ['5pct', 'Watchlist: 5%+ holders']].map(([k, l]) => `<button data-wt="${k}" class="${k === tab ? 'on' : ''}">${l}</button>`).join('')}</div>${wireTable(shown.slice(0, 120))}`,
         { cls: 'full', foot: 'Buy/Sale = open-market (Form 4 codes P/S); awards, option exercises and tax withholding are compensation-related. 13D = active intent, 13G = passive. Tap a ticker for its full ownership screen.' })}</div>`;
   el.querySelectorAll('[data-wt]').forEach(b => b.onclick = () => V.INS(el, null, b.dataset.wt));
 };
+function insMarket(el, W, sub = 'open') {
+  const rows = W.rows || [], val = r => (r.shares || 0) * (r.price || 0);
+  const buys = rows.filter(r => r.code === 'P'), sells = rows.filter(r => r.code === 'S'), fives = rows.filter(r => r.kind === '5pct');
+  const shown = sub === 'buys' ? buys : sub === 'sells' ? sells : sub === '5pct' ? fives : rows;
+  const topBuys = Object.entries(buys.reduce((m, r) => (m[r.t] = (m[r.t] || 0) + val(r), m), {})).sort((x, y) => y[1] - x[1]).slice(0, 10);
+  el.innerHTML = head('INS', `Every SEC-registered company · open-market insider trades of $100k+ and 13D/13G filings, last 14 days · updated ${ago(W.updated)}`)
+    + `<div class="grid">${panel('LAST 14 DAYS · MARKET-WIDE', `<div class="tiles">
+        <div class="tile"><div class="n">Insider buying</div><div class="v up">${fmtUSD(buys.reduce((a, r) => a + val(r), 0))}</div><div class="c muted">${buys.length} trades · ${new Set(buys.map(r => r.t)).size} companies</div></div>
+        <div class="tile"><div class="n">Insider selling</div><div class="v down">${fmtUSD(sells.reduce((a, r) => a + val(r), 0))}</div><div class="c muted">${sells.length} trades · ${new Set(sells.map(r => r.t)).size} companies</div></div>
+        <div class="tile"><div class="n">13D / 13G filings</div><div class="v">${fives.length}</div><div class="c muted">${fives.filter(r => /13D/.test(r.code)).length} activist (13D)</div></div></div>${backfill({ since: W.form4_complete_since })}`, { cls: 'span2', foot: 'Source: SEC EDGAR Form 4 XML and full-index · trades under $100k are on each company\'s OWN screen' })}
+      ${panel('MOST BOUGHT BY INSIDERS', topBuys.length ? `<table>${topBuys.map(([t, v]) => `<tr class="click" data-go="OWN ${esc(t)}"><td class="amber">${esc(t)}</td><td class="r up">${fmtUSD(v)}</td></tr>`).join('')}</table>` : '<div class="note">No open-market buys of $100k+ in the window.</div>')}
+      ${panel('WIRE', `<div class="tabs">${[['mkt', 'Market-wide'], ['all', 'Watchlist']].map(([k, l]) => `<button data-wt="${k}" class="${k === 'mkt' ? 'on' : ''}">${l}</button>`).join('')}</div>
+        <div class="tabs">${[['open', 'All'], ['buys', 'Buys'], ['sells', 'Sales'], ['5pct', '5%+ holders']].map(([k, l]) => `<button data-ws="${k}" class="${k === sub ? 'on' : ''}">${l}</button>`).join('')}</div>${wireTable(shown.slice(0, 200))}`,
+        { cls: 'full', foot: 'Buy/Sale = open-market (Form 4 codes P/S). 13D = active intent, 13G = passive. Tap a ticker for its ownership screen.' })}</div>`;
+  el.querySelectorAll('[data-wt]').forEach(b => b.onclick = () => V.INS(el, null, b.dataset.wt));
+  el.querySelectorAll('[data-ws]').forEach(b => b.onclick = () => insMarket(el, W, b.dataset.ws));
+}
 const FN = {
   MAIN: { d: 'Market monitor', f: V.MAIN, alias: ['TOP', 'HOME'] },
-  DES: { d: 'Company overview: quote, chart, SEC profile', f: V.DES, t: true },
+  DES: { d: 'Company overview: quote, chart, SEC profile', f: V.DES, t: true, co: true },
   GP: { d: 'Price chart (any TradingView symbol)', f: V.GP, t: true, alias: ['CHART', 'G'] },
-  FA: { d: 'Financial statements (SEC XBRL)', f: V.FA, t: true },
-  CF: { d: 'Company filings (SEC EDGAR)', f: V.CF, t: true },
-  OWN: { d: 'Ownership: 13F holders, insiders, 5% holders, structure', f: V.OWN, t: true, alias: ['HDS', 'HOLDERS'] },
-  INS: { d: 'Insider & 5%+ holder wire across the watchlist', f: V.INS, alias: ['INSIDER', 'INSIDERS', 'WIRE', 'FORM4'] },
-  SPLC: { d: 'Supply chain: disclosed customers & suppliers', f: V.SPLC, t: true, alias: ['SUPPLY', 'CUSTOMERS', 'SUPPLIERS'] },
+  FA: { d: 'Financial statements (SEC XBRL)', f: V.FA, t: true, co: true },
+  CF: { d: 'Company filings (SEC EDGAR)', f: V.CF, t: true, co: true },
+  OWN: { d: 'Ownership: 13F holders, insiders, 5% holders, structure', f: V.OWN, t: true, co: true, alias: ['HDS', 'HOLDERS'] },
+  INS: { d: 'Insider & 5%+ holder wire, market-wide', f: V.INS, alias: ['INSIDER', 'INSIDERS', 'WIRE', 'FORM4'] },
+  SPLC: { d: 'Supply chain: disclosed customers & suppliers', f: V.SPLC, t: true, co: true, alias: ['SUPPLY', 'CUSTOMERS', 'SUPPLIERS'] },
   MACRO: { d: 'US economic statistics (FRED)', f: V.MACRO, alias: ['ECST', 'ECON'] },
   S: { d: 'FRED series detail', f: V.S, t: true, hidden: true },
   YC: { d: 'Treasury yield curve & spreads', f: V.YC, alias: ['GC', 'CURVE', 'UST'] },
@@ -1116,7 +1234,7 @@ const FN = {
   LIQ: { d: 'Dollar liquidity: Fed, TGA, RRP, debt', f: V.LIQ, alias: ['TGA', 'DEBT'] },
   COT: { d: 'CFTC positioning (Commitments of Traders)', f: V.COT, t: true, alias: ['POS'] },
   CORR: { d: 'Correlation matrix & pairs', f: V.CORR, alias: ['PAIR', 'CORRELATION'] },
-  COMP: { d: 'Comparable companies (SEC XBRL)', f: V.COMP, alias: ['RV', 'COMPS'] },
+  COMP: { d: 'Comparable companies: watchlist, or industry peers of a ticker', f: V.COMP, t: true, opt: true, alias: ['RV', 'COMPS'] },
   IMP: { d: 'Import Investing.com CSV history', f: V.IMP, alias: ['IMPORT', 'CSV'] },
   GLOBE: { d: 'Globe: oil tankers, chokepoints & supply-chain flows', f: V.GLOBE, alias: ['SHIP', 'SHIPS', 'TANKER', 'TANKERS', 'MAP', 'FLOW', 'FLOWS', 'PORT'] },
   FUT: { d: 'Futures contract specs (CME / ICE)', f: V.FUT, alias: ['CT', 'SPECS'] },
@@ -1134,7 +1252,7 @@ const ALIAS = {}; Object.entries(FN).forEach(([k, v]) => { ALIAS[k] = k; (v.alia
 V.HELP = (el) => {
   el.innerHTML = head('MENU', 'Type a command and press GO. Ticker functions accept either order: "AAPL GP" or "GP AAPL". A ticker alone opens DES.')
     + `<div class="grid">${panel('FUNCTIONS', `<div class="fncards">${Object.entries(FN).filter(([, v]) => !v.hidden).map(([k, v]) => `<div class="fncard" data-go="${k}"><b>${k}</b>${esc(v.d)}${v.alias ? ` <span class="muted">(${v.alias.join(', ')})</span>` : ''}</div>`).join('')}</div>`, { cls: 'full' })}
-      ${panel('EXAMPLES', `<div class="fncards">${(D.meta?.demo ? ['GLOBE', 'ACME', 'ACME FA', 'ACME OWN', 'ACME SPLC', 'COMP', 'COT', 'CORR', 'LIQ', 'GLBR', 'S CPILFESL', 'IMP'] : ['GLOBE', 'NVDA', 'MSFT FA', 'AAPL OWN', 'NVDA SPLC', 'COMP', 'COT', 'CORR', 'LIQ', 'GLBR', 'GP CME_MINI:ES1!', 'S CPILFESL', 'IMP']).map(c => `<div class="fncard" data-go="${c}"><b>${c}</b></div>`).join('')}</div>`, { cls: 'full' })}
+      ${panel('EXAMPLES', `<div class="fncards">${(D.meta?.demo ? ['GLOBE', 'ACME', 'ACME FA', 'ACME OWN', 'ACME SPLC', 'COMP', 'COT', 'CORR', 'LIQ', 'GLBR', 'S CPILFESL', 'IMP'] : ['GLOBE', 'NVDA', 'MSFT FA', 'AAPL OWN', 'F SPLC', 'COMP F', 'INS', 'COT', 'CORR', 'LIQ', 'GLBR', 'GP CME_MINI:ES1!', 'S CPILFESL', 'IMP']).map(c => `<div class="fncard" data-go="${c}"><b>${c}</b></div>`).join('')}</div>`, { cls: 'full' })}
       ${panel('KEYBOARD', `<dl class="kv"><dt>/</dt><dd>focus command line</dd><dt>Esc</dt><dd>back to MAIN</dd><dt>↑ ↓</dt><dd>pick a suggestion</dd></dl>`)}</div>`;
 };
 FN.HELP.f = V.HELP;
@@ -1157,19 +1275,25 @@ function fromHash() {
 function go(input) {
   const { fn, arg } = parse(input);
   if (FN[fn]?.t && arg && fn !== 'S' && fn !== 'COT') state.ticker = arg;
-  const h = toHash(fn, FN[fn]?.t ? (arg || (fn === 'S' || fn === 'COT' ? '' : state.ticker)) : null);
+  const h = toHash(fn, FN[fn]?.t ? (arg || (fn === 'S' || fn === 'COT' || FN[fn].opt ? '' : state.ticker)) : null);
   if (location.hash === h) render(); else location.hash = h;
 }
 function render() {
   const { fn, arg } = fromHash(), view = $('#view');
   charts = [];
   const def = FN[fn] || FN.MAIN;
-  const own = fn === 'S' || fn === 'COT'; // functions whose argument isn't a ticker
-  let a = def.t ? (arg || (fn === 'S' ? 'DGS10' : fn === 'COT' ? null : state.ticker)) : null;
+  const own = fn === 'S' || fn === 'COT' || def.opt; // functions whose argument isn't a ticker, or is optional
+  let a = def.t ? (arg || (fn === 'S' ? 'DGS10' : own ? null : state.ticker)) : null;
   if (a && !own && hashSafe(a) === hashSafe(state.ticker)) a = state.ticker; // keep symbols like CME_MINI:ES1! intact
   if (def.t && !own && a) { state.ticker = a; store.set('ticker', a); }
   const fail = e => { view.innerHTML = `<div class="err">Couldn't render ${esc(fn)}: ${esc(e.message)}</div>`; console.error(e); };
-  try { const r = def.f(view, a); if (r && r.catch) r.catch(fail); } catch (e) { fail(e); }
+  const run = () => { try { const r = def.f(view, a); if (r && r.catch) r.catch(fail); } catch (e) { fail(e); } };
+  if (def.co && a && !PREVIEW && !inWatch(a) && !(normT(a) in U.co)) {
+    // not a watchlist name: fetch its per-ticker file (and the ticker index, for a useful message if it's unknown)
+    view.innerHTML = head(`${fn} ${esc(normT(a))}`) + '<div class="note" style="padding:20px">Loading…</div>';
+    const want = location.hash;
+    Promise.all([loadCo(a), loadIdx()]).then(() => { if (location.hash === want) run(); });
+  } else run();
   document.querySelectorAll('.nav button').forEach(b => b.classList.toggle('on', b.dataset.go === fn || (fn === 'MACRO' && b.dataset.go === 'MACRO')));
   document.title = `${fn}${a ? ' ' + a : ''} · FT Terminal`;
   window.scrollTo(0, 0);
@@ -1183,7 +1307,15 @@ function setupCmd() {
     if (!q) { box.style.display = 'none'; return; }
     const last = q.split(/\s+/).pop();
     const fns = Object.entries(FN).filter(([k, v]) => !v.hidden && (k.startsWith(last) || (v.alias || []).some(a => a.startsWith(last)))).map(([k, v]) => [k, v.d]);
-    const tks = (D.filings?.companies || []).filter(c => c.ticker.startsWith(last) || c.name.toUpperCase().includes(q)).map(c => [c.ticker, c.name]);
+    const wl = (D.filings?.companies || []).filter(c => c.ticker.startsWith(last) || c.name.toUpperCase().includes(q)).map(c => [c.ticker, c.name]);
+    const uni = [];
+    if (U.idx && last) {
+      const exact = U.idx.get(last); if (exact) uni.push([exact[0], exact[1]]);
+      for (const r of U.idx.values()) { if (uni.length >= 8) break; if (r[0] !== last && (r[0].startsWith(last) || (q.length >= 3 && String(r[1]).toUpperCase().includes(q)))) uni.push([r[0], r[1]]); }
+    }
+    const pre = q.includes(' ') ? q.slice(0, q.lastIndexOf(' ') + 1) : '';
+    const withFn = pre && ALIAS[pre.trim()] ? pre : '';
+    const tks = [...wl, ...uni.filter(u => !wl.some(w => w[0] === u[0]))].map(([t, n]) => [withFn + t, n]);
     const srs = allSeries().filter(s => s.id.startsWith(last) || s.name.toUpperCase().includes(q)).map(s => ['S ' + s.id, s.name]);
     items = [...fns, ...tks, ...srs].slice(0, 10);
     sel = -1;
@@ -1193,6 +1325,7 @@ function setupCmd() {
   const pick = i => { input.value = items[i][0]; box.style.display = 'none'; submit(); };
   const submit = () => { const v = input.value.trim(); if (!v) return; go(v); input.value = ''; box.style.display = 'none'; input.blur(); };
   input.addEventListener('input', show);
+  input.addEventListener('focus', () => loadIdx().then(() => { if (input.value.trim()) show(); }));
   input.addEventListener('keydown', e => {
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); if (!items.length) return; sel = (sel + (e.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length; box.querySelectorAll('div').forEach((d, i) => d.classList.toggle('on', i === sel)); }
     if (e.key === 'Enter' && sel >= 0) { e.preventDefault(); pick(sel); }

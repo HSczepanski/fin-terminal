@@ -102,6 +102,24 @@ No build step and no dependencies: stdlib Python plus one HTML/CSS/JS front end.
 - Supply-chain routes (`scripts/build_routes.py`) are schematic: they show where crude, LNG, container, grain and ore flows go and which chokepoints they pass, not individual voyages or volumes.
 - Land outlines: Natural Earth 1:110m via world-atlas (public domain / ISC). Globe rendering: d3 from cdnjs.
 
+## All companies (every SEC-registered ticker)
+
+`DES`, `FA`, `CF`, `OWN`, `SPLC` and `COMP <ticker>` work for any of the ~10,000 tickers on the SEC's company list, not just the watchlist. `scripts/universe.py` builds one file per ticker (`data/u/co/<TICKER>.json`) from the SEC's bulk files, and the page loads a ticker's file when you open it:
+
+| Screen | Source | Refresh |
+|---|---|---|
+| Profile, filings, financials | `submissions.zip` + `companyfacts.zip` bulk archives | Daily |
+| 13F holders | 13F data sets, every CUSIP; CUSIP→ticker from the SEC fails-to-deliver files, issuer names and OpenFIGI | Quarterly |
+| Insider trades | Each Form 4's XML, newest first, ~12,000 per run (the first few days backfill 90 days) | Every run |
+| 5%+ holders | EDGAR full-index master files (subject + filer) | Daily |
+| Subsidiaries | 10-K Exhibit 21, ~700 companies per run | Incremental |
+| Supply chain | Financial Statement & Notes data sets: every filer's tagged customer/supplier concentrations, so reverse links ("who sells to Ford") come from the whole market | Monthly |
+| Corporate family | GLEIF API, called from the browser | Live |
+
+`COMP <ticker>` lists industry peers by SIC code. `INS` defaults to a market-wide wire of $100k+ open-market insider trades and 13D/13G filings.
+
+These files are served by GitHub Pages but not committed. Their working state is carried between runs with `actions/cache`. If the cache is evicted (after 7 days without a run), the next runs rebuild it. On Cloudflare hosting, deploy the built `data/u/` folder with `wrangler pages deploy` instead of relying on git.
+
 ## OWN and SPLC notes
 
 - **OWN** uses the SEC's quarterly 13F data sets, so holdings are as of the last quarter-end that the SEC has published (filed up to 45 days after quarter-end, then compiled quarterly). Only managers with $100M+ in US equities file 13F; non-US funds and retail are invisible. Insider trades (Form 4) and 13D/13G filings update daily. Corporate trees come from GLEIF (entities with LEIs) and the 10-K Exhibit 21 list. If GLEIF matches the wrong entity, pin the LEI in `LEI_OVERRIDES`.

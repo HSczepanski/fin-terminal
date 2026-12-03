@@ -261,3 +261,79 @@ def gleif_children_summary(children: list[dict], total: int | None) -> dict:
         names.append([e.get("legalName", {}).get("name", ""), cc, c.get("id")])
     return {"total": total if total is not None else len(children), "by_country": sorted(countries.items(), key=lambda x: -x[1]),
             "sample": sorted(names)[:150]}
+
+
+# ----------------------------------------------------------------------------- universe helpers (all SEC tickers)
+def parse_form4_full(xml_bytes: bytes) -> tuple[int | None, list[dict]]:
+    """Like parse_form4, plus the issuer CIK (a Form 4 sits under both the issuer's and the insider's CIK)."""
+    root = ET.fromstring(xml_bytes)
+    try:
+        issuer = int((root.findtext("issuer/issuerCik") or "").strip())
+    except ValueError:
+        issuer = None
+    return issuer, parse_form4(xml_bytes)
+
+
+def parse_master_idx(text: str, forms: set | None = None) -> list[tuple[int, str, str, str, str]]:
+    """EDGAR full-index master.idx -> [(cik, company name, form, date filed, accession)]."""
+    out, body = [], False
+    for line in text.splitlines():
+        if not body:
+            body = line.startswith("-----")
+            continue
+        parts = line.split("|")
+        if len(parts) != 5:
+            continue
+        cik, name, form, date, fname = parts
+        if forms and form not in forms:
+            continue
+        acc = fname.rsplit("/", 1)[-1].replace(".txt", "")
+        try:
+            out.append((int(cik), name.strip(), form, date.strip(), acc))
+        except ValueError:
+            continue
+    return out
+
+
+def parse_ftd(text: str) -> dict:
+    """SEC fails-to-deliver file -> {CUSIP: SYMBOL} (a free, SEC-published CUSIP/ticker cross-reference)."""
+    out = {}
+    for line in text.splitlines()[1:]:
+        p = line.split("|")
+        if len(p) < 3:
+            continue
+        cusip, sym = p[1].strip().upper(), p[2].strip().upper()
+        if len(cusip) == 9 and sym and sym.replace(".", "").replace("/", "").replace("-", "").isalnum():
+            out[cusip] = sym.replace(".", "-").replace("/", "-")
+    return out
+
+
+def aggregate_by_cusip(info_rows, acc_to_cik: dict):
+    """All 13F share positions (no options) -> ({cusip: {manager_cik: [shares, value]}}, {cusip: issuer name})."""
+    out, names = {}, {}
+    for r in info_rows:
+        cik = acc_to_cik.get(r.get("ACCESSION_NUMBER"))
+        if not cik or (r.get("SSHPRNAMTTYPE") or "").upper() != "SH" or (r.get("PUTCALL") or "").strip():
+            continue
+        try:
+            sh, val = float(r.get("SSHPRNAMT") or 0), float(r.get("VALUE") or 0)
+        except ValueError:
+            continue
+        cusip = (r.get("CUSIP") or "").upper().strip()
+        if len(cusip) != 9:
+            continue
+        slot = out.setdefault(cusip, {}).setdefault(cik, [0.0, 0.0])
+        slot[0] += sh
+        slot[1] += val
+        if cusip not in names:
+            names[cusip] = (r.get("NAMEOFISSUER") or "").strip()
+    return out, names
+
+
+def dg_subject(parties: list, universe_ciks: set, freq: dict) -> int | None:
+    """Pick the subject company of a 13D/13G from its parties: the listed company; if several are listed,
+    the one that appears in the fewest 13D/G filings (big filers such as BlackRock appear in thousands)."""
+    listed = [c for c, _ in parties if c in universe_ciks]
+    if not listed:
+        return None
+    return min(listed, key=lambda c: freq.get(c, 0))

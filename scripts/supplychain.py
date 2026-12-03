@@ -166,3 +166,162 @@ def match_counterparty(name: str, targets: dict) -> str | None:
         if len(k) >= 5 and (n.startswith(k) or k.startswith(n) and len(n) >= 5):
             return t
     return None
+
+
+# ----------------------------------------------------------------------------- universe: Financial Statement & Notes data sets
+def _axis(a: str) -> str:
+    a = local(a.strip())
+    return a if a.endswith("Axis") else a + "Axis"
+
+
+def parse_segments(seg: str) -> dict:
+    """FSN 'segments' string ('Axis=Member;Axis2=Member2;') -> {AxisNameAxis: member}."""
+    out = {}
+    for part in (seg or "").split(";"):
+        if "=" in part:
+            a, m = part.split("=", 1)
+            if a.strip():
+                out[_axis(a)] = local(m.strip())
+    return out
+
+
+def links_from_dims(rows: list[tuple[dict, str, str, float]]) -> list[dict]:
+    """rows: [(dims, start, end, value)] for ConcentrationRiskPercentage facts -> link records (latest per counterparty)."""
+    found = {}
+    for dims, start, end, v in rows:
+        cp_axis = next((a for a in dims if a not in NON_COUNTERPARTY_AXES), None)
+        if not cp_axis:
+            continue
+        rel, basis = classify(dims.get(TYPE_AXIS, ""), dims.get(BENCH_AXIS, ""))
+        if rel is None:
+            rel = "supplier" if "supplier" in cp_axis.lower() or "vendor" in cp_axis.lower() else "customer"
+        pct = v * 100 if v <= 1.0 else v
+        name = camel_label(dims[cp_axis])
+        key = (norm_name(name), rel, basis)
+        if key not in found or (end or "") > (found[key]["end"] or ""):
+            found[key] = {"name": name, "rel": rel, "basis": basis, "pct": round(pct, 2), "start": start, "end": end,
+                          "anonymized": bool(ANON.match(name.strip()))}
+    return sorted(found.values(), key=lambda r: (r["rel"], -(r["pct"] or 0)))
+
+
+def _ymd(s: str) -> str | None:
+    s = (s or "").strip()
+    return f"{s[:4]}-{s[4:6]}-{s[6:8]}" if len(s) == 8 and s.isdigit() else (s or None)
+
+
+def _tsv_member(zf, name: str):
+    return next((m for m in zf.namelist() if m.lower().rsplit("/", 1)[-1] == name), None)
+
+
+def fsn_concentration(zf) -> dict:
+    """One Financial Statement & Notes zip -> {adsh: {cik, name, form, filed, period, links}} for filings that tag
+    ConcentrationRiskPercentage with a counterparty axis. Streams num.tsv (several GB) with a cheap pre-filter."""
+    import io as _io
+    num_m, dim_m, sub_m = _tsv_member(zf, "num.tsv"), _tsv_member(zf, "dim.tsv"), _tsv_member(zf, "sub.tsv")
+    if not num_m or not sub_m:
+        raise RuntimeError("num.tsv/sub.tsv not in notes zip")
+    raw = {}
+    with zf.open(num_m) as fh:
+        f = _io.TextIOWrapper(fh, encoding="utf-8", errors="replace")
+        hdr = f.readline().rstrip("\n").split("\t")
+        ix = {h: i for i, h in enumerate(hdr)}
+        i_adsh, i_tag, i_ddate, i_qtrs, i_val = ix["adsh"], ix["tag"], ix["ddate"], ix.get("qtrs"), ix["value"]
+        i_seg, i_dimh = ix.get("segments"), ix.get("dimh")
+        for line in f:
+            if "ConcentrationRiskPercentage" not in line:
+                continue
+            p = line.rstrip("\n").split("\t")
+            if len(p) < len(hdr) - 2 or p[i_tag] not in CONC_FACTS:
+                continue
+            try:
+                v = float(p[i_val])
+            except (ValueError, IndexError):
+                continue
+            seg = p[i_seg] if i_seg is not None else None
+            dimh = p[i_dimh] if i_dimh is not None else None
+            q = int(p[i_qtrs]) if i_qtrs is not None and p[i_qtrs].isdigit() else 0
+            raw.setdefault(p[i_adsh], []).append((seg, dimh, p[i_ddate], q, v))
+    if not raw:
+        return {}
+    segs = {}
+    need = {r[1] for rows in raw.values() for r in rows if r[0] is None and r[1]}
+    if need and dim_m:
+        with zf.open(dim_m) as fh:
+            f = _io.TextIOWrapper(fh, encoding="utf-8", errors="replace")
+            hdr = f.readline().rstrip("\n").split("\t")
+            ix = {h: i for i, h in enumerate(hdr)}
+            for line in f:
+                p = line.rstrip("\n").split("\t")
+                h = p[ix["dimhash"]] if len(p) > ix["dimhash"] else None
+                if h in need:
+                    segs[h] = p[ix["segments"]] if len(p) > ix["segments"] else ""
+    subs = {}
+    with zf.open(sub_m) as fh:
+        f = _io.TextIOWrapper(fh, encoding="utf-8", errors="replace")
+        hdr = f.readline().rstrip("\n").split("\t")
+        ix = {h: i for i, h in enumerate(hdr)}
+        for line in f:
+            p = line.rstrip("\n").split("\t")
+            if len(p) < len(hdr) or p[ix["adsh"]] not in raw:
+                continue
+            subs[p[ix["adsh"]]] = p
+    out = {}
+    for adsh, rows in raw.items():
+        s = subs.get(adsh)
+        if not s:
+            continue
+        g = lambda k: s[ix[k]] if k in ix else ""  # noqa: E731
+        facts = []
+        for seg, dimh, ddate, q, v in rows:
+            dims = parse_segments(seg if seg is not None else segs.get(dimh, ""))
+            end = _ymd(ddate)
+            start = None
+            if q and end:
+                try:
+                    import datetime as _dt
+                    e = _dt.date.fromisoformat(end)
+                    m = e.month - 3 * q
+                    y = e.year + (m - 1) // 12
+                    m = (m - 1) % 12 + 1
+                    start = _dt.date(y, m, 1).isoformat()
+                except ValueError:
+                    start = None
+            facts.append((dims, start, end, v))
+        links = links_from_dims(facts)
+        if links:
+            try:
+                cik = int(g("cik"))
+            except ValueError:
+                continue
+            out[adsh] = {"cik": cik, "name": g("name"), "form": g("form"), "filed": _ymd(g("filed")), "period": _ymd(g("period")), "links": links}
+    return out
+
+
+GENERIC_TAILS = {"STORES", "GROUP", "HOLDING", "HOLDINGS", "INTERNATIONAL", "INTL", "AFFILIATES", "SUBSIDIARIES",
+                 "ANDAFFILIATES", "ANDSUBSIDIARIES", "ANDITSAFFILIATES", "ANDITSSUBSIDIARIES", "ITSAFFILIATES", "ITSSUBSIDIARIES",
+                 "USA", "US", "AMERICA", "NORTHAMERICA", "WORLDWIDE", "GLOBAL", "COMPANIES", "ENTERPRISES", "ANDCOMPANY"}
+
+
+class NameIndex:
+    """Counterparty label -> ticker. Exact normalized match, or the label is a listed company's name plus a
+    generic tail ('Walmart Stores', 'Apple and its affiliates'). Stricter than match_counterparty so that a
+    universe-wide graph doesn't create false links ('Target Hospitality' is not Target)."""
+
+    def __init__(self, names: dict):
+        self.exact = {k: v for k, v in names.items() if len(k) >= 3}
+        self.by5 = {}
+        for k, v in self.exact.items():
+            if len(k) >= 5:
+                self.by5.setdefault(k[:5], []).append((k, v))
+
+    def match(self, label: str) -> str | None:
+        n = norm_name(label)
+        if len(n) < 3:
+            return None
+        if n in self.exact:
+            return self.exact[n]
+        best = None
+        for k, v in self.by5.get(n[:5], []):
+            if n.startswith(k) and (n[len(k):] in GENERIC_TAILS) and (best is None or len(k) > len(best[0])):
+                best = (k, v)
+        return best[1] if best else None

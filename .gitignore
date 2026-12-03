@@ -3,3 +3,6 @@ demo/
 __pycache__/
 *.pyc
 data/.*.tmp
+data/u/
+data/u.new/
+.ucache/
