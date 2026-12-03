@@ -89,4 +89,10 @@ jobs:
           path: .
       - if: ${{ vars.HOSTING != 'cloudflare' }}
         id: deployment
+        continue-on-error: true
+        uses: actions/deploy-pages@v4
+      # GitHub occasionally can't see a just-uploaded Pages artifact; wait and try once more.
+      - if: ${{ vars.HOSTING != 'cloudflare' && steps.deployment.outcome == 'failure' }}
+        run: sleep 60
+      - if: ${{ vars.HOSTING != 'cloudflare' && steps.deployment.outcome == 'failure' }}
         uses: actions/deploy-pages@v4
