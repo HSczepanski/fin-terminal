@@ -209,6 +209,42 @@ def test_universe_end_to_end():
         assert json.loads((U.OUT / "co" / "F.json").read_text())["own"]["insiders"]["rows"]
 
 
+
+def test_companyfacts_fallback():
+    """The SEC sometimes refuses companyfacts.zip (403); financials then come from the per-company API."""
+    def r2(url):
+        if url.endswith("companyfacts.zip"):
+            raise RuntimeError("download x failed: HTTP Error 403: Forbidden")
+        if "api/xbrl/companyfacts/CIK0000037996" in url:
+            return json.dumps(facts([(2024, 185e9), (2025, 190e9)])).encode()
+        if "api/xbrl/companyfacts/" in url:
+            raise RuntimeError("GET x failed: HTTP Error 404: Not Found")
+        return router(url)
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        U.STATE, U.OUT, U.ROOT = tmp / "state", tmp / "out" / "u", tmp
+        (tmp / "out").mkdir()
+        (tmp / "data").mkdir()
+        U.MIN_TICKERS, U.MIN_COMPANIES = 3, 3
+        U.SEC_LIMIT = U.Limiter(10000)
+        U.get = lambda url, **kw: r2(url)
+
+        def dl(url, dest, **kw):
+            Path(dest).write_bytes(r2(url))
+            return dest
+        U.download = dl
+        real_sleep = U.time.sleep
+        U.time.sleep = lambda s: None
+        try:
+            assert U.main() == 0
+        finally:
+            U.time.sleep = real_sleep
+        f = json.loads((U.OUT / "co" / "F.json").read_text())
+        assert f["co"]["financials"]["revenue"]["annual"][-1][1] == 190e9
+        assert json.loads((U.OUT / "co" / "WMT.json").read_text())["co"]["financials"] == {}
+        assert (U.OUT / "comp" / "3711.json").exists()
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

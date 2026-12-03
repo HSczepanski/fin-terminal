@@ -70,6 +70,8 @@ FORM4_BUDGET = int(os.environ.get("UNIVERSE_FORM4_BUDGET", "12000"))
 EX21_BUDGET = int(os.environ.get("UNIVERSE_EX21_BUDGET", "700"))
 FSN_MONTHS_PER_RUN = int(os.environ.get("UNIVERSE_FSN_MONTHS", "3"))
 FIGI_BUDGET = int(os.environ.get("UNIVERSE_FIGI_BUDGET", "1500"))
+FACTS_BUDGET = int(os.environ.get("UNIVERSE_FACTS_BUDGET", "3000"))  # per-company XBRL API calls per run when the bulk zip is refused
+PERIODIC = ("10-K", "10-Q", "20-F", "40-F", "10-K/A", "10-Q/A", "10-KT")
 MIN_TICKERS, MIN_COMPANIES = 1000, 500  # sanity floors for the SEC bulk files
 FILING_FORMS = {"10-K", "10-Q", "8-K", "10-K/A", "10-Q/A", "DEF 14A", "S-1", "20-F", "6-K", "40-F", "SC 13D", "SC 13G",
                 "SCHEDULE 13D", "SCHEDULE 13G", "S-3", "424B5", "11-K", "ARS"}
@@ -207,7 +209,7 @@ def company_from_submissions(sub: dict, cik: int) -> dict:
     forms, accs, docs, dates = rec.get("form", []), rec.get("accessionNumber", []), rec.get("primaryDocument", []), rec.get("filingDate", [])
     periods, descs, items = rec.get("reportDate", []), rec.get("primaryDocDescription", []), rec.get("items", [])
     cut4 = (TODAY - dt.timedelta(days=INSIDER_DAYS)).isoformat()
-    filings, f4, tenk = [], [], None
+    filings, f4, tenk, periodic = [], [], None, None
     for i, form in enumerate(forms):
         acc, doc, date = accs[i], docs[i] if i < len(docs) else "", dates[i] if i < len(dates) else ""
         if form in FILING_FORMS and len(filings) < 40:
@@ -218,9 +220,11 @@ def company_from_submissions(sub: dict, cik: int) -> dict:
             f4.append([acc, doc, date])
         if tenk is None and form in ANNUAL:
             tenk = [acc, date, doc]
+        if periodic is None and form in PERIODIC:
+            periodic = date
     return {"name": sub.get("name"), "cik": f"{cik:010d}", "sic": sub.get("sic"), "sic_desc": sub.get("sicDescription"),
             "exchange": (sub.get("exchanges") or [None])[0], "fiscal_year_end": sub.get("fiscalYearEnd"),
-            "state_inc": sub.get("stateOfIncorporation"), "filings": filings, "f4": f4, "tenk": tenk,
+            "state_inc": sub.get("stateOfIncorporation"), "filings": filings, "f4": f4, "tenk": tenk, "periodic": periodic,
             "edgar_url": f"https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK={cik:010d}&type=&dateb=&owner=include&count=40"}
 
 
@@ -262,7 +266,7 @@ def phase_bulk(st: dict) -> None:
             raise RuntimeError(f"submissions archive produced only {len(new)} companies")
         for k, c in new.items():  # keep yesterday's financials until today's companyfacts pass succeeds
             old = cos.get(k) or {}
-            c["financials"], c["shares_out"] = old.get("financials", {}), old.get("shares_out")
+            c["financials"], c["shares_out"], c["facts_at"] = old.get("financials", {}), old.get("shares_out"), old.get("facts_at")
         cos = new
         save("companies", cos)
         st["subs_date"] = TODAY.isoformat()
@@ -271,24 +275,65 @@ def phase_bulk(st: dict) -> None:
         log("bulk: financials already refreshed today")
         return
     time.sleep(20)  # space out the two multi-GB requests
-    with tempfile.TemporaryDirectory() as tmp:
-        log("bulk: downloading companyfacts.zip")
-        p = download("https://www.sec.gov/Archives/edgar/daily-index/bulkdata/companyfacts.zip", Path(tmp) / "f.zip")
-        n_fin = 0
-        with zipfile.ZipFile(p) as zf:
-            have = set(zf.namelist())
-            for cik in ciks:
-                n, c = f"CIK{cik:010d}.json", cos.get(str(cik))
-                if c is None or n not in have:
-                    continue
-                try:
-                    c["financials"], c["shares_out"] = financials_from_facts(jloads(zf.read(n)))
-                    n_fin += bool(c["financials"])
-                except Exception as e:  # noqa: BLE001
-                    log(f"  companyfacts {cik}: {e}")
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            log("bulk: downloading companyfacts.zip")
+            p = download("https://www.sec.gov/Archives/edgar/daily-index/bulkdata/companyfacts.zip", Path(tmp) / "f.zip", retries=1)
+            n_fin = 0
+            with zipfile.ZipFile(p) as zf:
+                have = set(zf.namelist())
+                for cik in ciks:
+                    n, c = f"CIK{cik:010d}.json", cos.get(str(cik))
+                    if c is None or n not in have:
+                        continue
+                    try:
+                        c["financials"], c["shares_out"] = financials_from_facts(jloads(zf.read(n)))
+                        c["facts_at"] = TODAY.isoformat()
+                        n_fin += bool(c["financials"])
+                    except Exception as e:  # noqa: BLE001
+                        log(f"  companyfacts {cik}: {e}")
+        save("companies", cos)
+        st["facts_date"] = st["bulk_date"] = TODAY.isoformat()
+        log(f"bulk: {n_fin} companies with XBRL financials")
+    except Exception as e:  # noqa: BLE001
+        log(f"bulk: companyfacts.zip unavailable ({e}); using the per-company XBRL API instead")
+        facts_per_company(st, cos)
+
+
+def facts_per_company(st: dict, cos: dict) -> None:
+    """Fallback when the SEC refuses the bulk archive: data.sec.gov/api/xbrl/companyfacts per company,
+    only for companies never fetched or with a 10-K/10-Q filed since the last fetch. Biggest companies first."""
+    order = {}
+    for i, (_t, _n, cik, _e) in enumerate(st["tickers"]):
+        order.setdefault(str(cik), i)
+    need = [k for k, c in cos.items() if not c.get("facts_at") or (c.get("periodic") and c["periodic"] > c["facts_at"])]
+    need.sort(key=lambda k: (cos[k].get("facts_at") is not None, order.get(k, 1e9)))
+    todo = need[:FACTS_BUDGET]
+    stop_at = time.monotonic() + max(0, min(20, minutes_left() - 45)) * 60
+    lock, done = threading.Lock(), [0, 0]
+
+    def fetch(k):
+        if time.monotonic() > stop_at:
+            return
+        try:
+            facts = jloads(get(f"https://data.sec.gov/api/xbrl/companyfacts/CIK{int(k):010d}.json", timeout=60, retries=3))
+            fin, so = financials_from_facts(facts)
+        except Exception as e:  # noqa: BLE001
+            if "404" not in str(e):
+                return
+            fin, so = {}, None  # no XBRL facts for this filer
+        with lock:
+            c = cos[k]
+            c["financials"], c["shares_out"], c["facts_at"] = fin, so if so is not None else c.get("shares_out"), TODAY.isoformat()
+            done[0] += 1
+            done[1] += bool(fin)
+
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        list(ex.map(fetch, todo))
     save("companies", cos)
-    st["facts_date"] = st["bulk_date"] = TODAY.isoformat()
-    log(f"bulk: {n_fin} companies with XBRL financials")
+    left = sum(1 for c in cos.values() if not c.get("facts_at"))
+    st["facts_pending"] = left
+    log(f"facts: fetched {done[0]} companies ({done[1]} with financials); {left} never fetched yet")
 
 
 # ---------------------------------------------------------------- phase: 13F holders for every CUSIP (quarterly)
