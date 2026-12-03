@@ -134,13 +134,27 @@ def get(url: str, *, timeout: int = 60, retries: int = 4, sec: bool = True, head
     raise RuntimeError(f"GET {url} failed: {last}")
 
 
-def download(url: str, dest: Path, *, timeout: int = 900) -> Path:
-    """Stream a large SEC file to disk."""
-    SEC_LIMIT.wait()
-    req = urllib.request.Request(url, headers={"User-Agent": ua(), "Accept-Encoding": "identity"})
-    with urllib.request.urlopen(req, timeout=timeout) as r, open(dest, "wb") as f:
-        shutil.copyfileobj(r, f, 1 << 20)
-    return dest
+def download(url: str, dest: Path, *, timeout: int = 900, retries: int = 3) -> Path:
+    """Stream a large SEC file to disk. The SEC answers 403/429 when it throttles; back off and retry."""
+    last = None
+    for attempt in range(retries):
+        SEC_LIMIT.wait()
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": ua(), "Accept-Encoding": "identity"})
+            with urllib.request.urlopen(req, timeout=timeout) as r, open(dest, "wb") as f:
+                shutil.copyfileobj(r, f, 1 << 20)
+            return dest
+        except urllib.error.HTTPError as e:
+            last = e
+            if e.code in (400, 401, 404, 410) or attempt == retries - 1:
+                break
+            wait = 90 * (attempt + 1)
+            log(f"  {url.rsplit('/', 1)[-1]}: HTTP {e.code}, retrying in {wait}s")
+            time.sleep(wait)
+        except Exception as e:  # noqa: BLE001
+            last = e
+            time.sleep(15)
+    raise RuntimeError(f"download {url} failed: {last}")
 
 
 # ---------------------------------------------------------------- state (gzip JSON)
@@ -227,33 +241,44 @@ def financials_from_facts(facts: dict) -> tuple[dict, float | None]:
 
 
 def phase_bulk(st: dict) -> None:
+    """Two steps with their own dates, so a throttled second download keeps the first step's work."""
     cos = load("companies")
-    if st.get("bulk_date") == TODAY.isoformat() and cos:
-        log("bulk: already built today")
-        return
     ciks = sorted({r[2] for r in st["tickers"]})
+    if st.get("subs_date") != TODAY.isoformat() or not cos:
+        with tempfile.TemporaryDirectory() as tmp:
+            log("bulk: downloading submissions.zip")
+            p = download("https://www.sec.gov/Archives/edgar/daily-index/bulkdata/submissions.zip", Path(tmp) / "s.zip")
+            new = {}
+            with zipfile.ZipFile(p) as zf:
+                have = set(zf.namelist())
+                for cik in ciks:
+                    n = f"CIK{cik:010d}.json"
+                    if n in have:
+                        try:
+                            new[str(cik)] = company_from_submissions(jloads(zf.read(n)), cik)
+                        except Exception as e:  # noqa: BLE001
+                            log(f"  submissions {cik}: {e}")
+        if len(new) < MIN_COMPANIES:
+            raise RuntimeError(f"submissions archive produced only {len(new)} companies")
+        for k, c in new.items():  # keep yesterday's financials until today's companyfacts pass succeeds
+            old = cos.get(k) or {}
+            c["financials"], c["shares_out"] = old.get("financials", {}), old.get("shares_out")
+        cos = new
+        save("companies", cos)
+        st["subs_date"] = TODAY.isoformat()
+        log(f"bulk: {len(cos)} companies from submissions")
+    if st.get("facts_date") == TODAY.isoformat():
+        log("bulk: financials already refreshed today")
+        return
+    time.sleep(20)  # space out the two multi-GB requests
     with tempfile.TemporaryDirectory() as tmp:
-        tmp = Path(tmp)
-        log("bulk: downloading submissions.zip")
-        download("https://www.sec.gov/Archives/edgar/daily-index/bulkdata/submissions.zip", tmp / "s.zip")
-        new = {}
-        with zipfile.ZipFile(tmp / "s.zip") as zf:
-            have = set(zf.namelist())
-            for cik in ciks:
-                n = f"CIK{cik:010d}.json"
-                if n in have:
-                    try:
-                        new[str(cik)] = company_from_submissions(jloads(zf.read(n)), cik)
-                    except Exception as e:  # noqa: BLE001
-                        log(f"  submissions {cik}: {e}")
-        (tmp / "s.zip").unlink()
-        log(f"bulk: {len(new)} companies from submissions; downloading companyfacts.zip")
-        download("https://www.sec.gov/Archives/edgar/daily-index/bulkdata/companyfacts.zip", tmp / "f.zip")
+        log("bulk: downloading companyfacts.zip")
+        p = download("https://www.sec.gov/Archives/edgar/daily-index/bulkdata/companyfacts.zip", Path(tmp) / "f.zip")
         n_fin = 0
-        with zipfile.ZipFile(tmp / "f.zip") as zf:
+        with zipfile.ZipFile(p) as zf:
             have = set(zf.namelist())
             for cik in ciks:
-                n, c = f"CIK{cik:010d}.json", new.get(str(cik))
+                n, c = f"CIK{cik:010d}.json", cos.get(str(cik))
                 if c is None or n not in have:
                     continue
                 try:
@@ -261,11 +286,9 @@ def phase_bulk(st: dict) -> None:
                     n_fin += bool(c["financials"])
                 except Exception as e:  # noqa: BLE001
                     log(f"  companyfacts {cik}: {e}")
-    if len(new) < MIN_COMPANIES:
-        raise RuntimeError(f"bulk build produced only {len(new)} companies")
-    save("companies", new)
-    st["bulk_date"] = TODAY.isoformat()
-    log(f"bulk: {len(new)} companies, {n_fin} with XBRL financials")
+    save("companies", cos)
+    st["facts_date"] = st["bulk_date"] = TODAY.isoformat()
+    log(f"bulk: {n_fin} companies with XBRL financials")
 
 
 # ---------------------------------------------------------------- phase: 13F holders for every CUSIP (quarterly)
@@ -732,7 +755,7 @@ def main() -> int:
         except Exception as e:  # noqa: BLE001
             traceback.print_exc()
             errors.append(f"{name}: {e}")
-            if required and not load("companies") and name != "tickers":
+            if required and name != "tickers" and not (STATE / "companies.json.gz").exists():
                 break
             if name == "tickers" and not st.get("tickers"):
                 break
