@@ -1,0 +1,5 @@
+build/
+demo/
+__pycache__/
+*.pyc
+data/.*.tmp

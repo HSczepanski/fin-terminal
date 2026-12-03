@@ -1,0 +1,67 @@
+name: Update data and deploy
+
+on:
+  schedule:
+    # Times are UTC. Weekdays: after Treasury curve (~4pm ET), NY Fed rates (~8am ET), FRED daily updates.
+    - cron: "17 13 * * 1-5"   # ~8:17am ET
+    - cron: "47 21 * * 1-5"   # ~4:47pm ET
+    - cron: "33 2 * * 2-6"    # ~9:33pm ET (late FRED/H.15 posts)
+  workflow_dispatch: {}        # "Run workflow" button in the Actions tab
+  push:
+    branches: [main]
+    paths-ignore: ["data/*.json"]   # pushes of new data/imports/*.csv still trigger a run
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: data-and-pages
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install websocket client (for the AIS snapshot)
+        run: pip install websockets
+
+      - name: Fetch data
+        env:
+          # Settings -> Secrets and variables -> Actions -> Variables -> SEC_USER_AGENT = "Your Name you@example.com"
+          SEC_USER_AGENT: ${{ vars.SEC_USER_AGENT }}
+          # Optional: Settings -> Secrets -> Actions -> New secret FRED_API_KEY (free) enables the release calendar
+          FRED_API_KEY: ${{ secrets.FRED_API_KEY }}
+          # Optional: free key from aisstream.io -> secret AISSTREAM_API_KEY enables live tanker positions on GLOBE
+          AISSTREAM_API_KEY: ${{ secrets.AISSTREAM_API_KEY }}
+          # Optional: free key from openfigi.com raises CUSIP->ticker mapping limits for OWN
+          OPENFIGI_API_KEY: ${{ secrets.OPENFIGI_API_KEY }}
+        run: python scripts/fetch_data.py
+
+      - name: Commit data
+        run: |
+          git config user.name "terminal-bot"
+          git config user.email "terminal-bot@users.noreply.github.com"
+          git add data/*.json
+          git diff --cached --quiet || git commit -m "data: refresh $(date -u +%Y-%m-%dT%H:%MZ)"
+          git push
+
+      # Hosting: GitHub Pages by default (public repo). If you host on Cloudflare Pages instead
+      # (needed for a private repo), add a repository variable HOSTING = cloudflare to skip these steps;
+      # Cloudflare redeploys by itself on every commit.
+      - if: ${{ vars.HOSTING != 'cloudflare' }}
+        uses: actions/configure-pages@v5
+      - if: ${{ vars.HOSTING != 'cloudflare' }}
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: .
+      - if: ${{ vars.HOSTING != 'cloudflare' }}
+        id: deployment
+        uses: actions/deploy-pages@v4
